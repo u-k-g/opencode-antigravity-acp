@@ -121,6 +121,8 @@ import {
   ACP_STREAM_META,
   API_ERROR_TOOL_FALLBACK,
   BACKGROUND_TEXT_IDLE_FLUSH_MS,
+  CANCEL_CLOSE_CONFIRM_TIMEOUT_MS,
+  CANCEL_SETTLE_TIMEOUT_MS,
   CODE_MODE_SUBAGENT_GUIDANCE,
   COOLDOWN_BUCKETS,
   COOLDOWN_STORAGE_KEY,
@@ -134,11 +136,16 @@ import {
   PASSIVE_WAIT_NATIVE_TOOLS,
   PLUGIN_RELOAD_TOOL_FALLBACK,
   PREAMBLE_STORAGE_KEY_PREFIX,
+  PROMPT_INACTIVITY_TIMEOUT_MS,
   RELAYED_TOOL_DRAIN_TIMEOUT_MS,
   SETTLING_PROMPT_TIMEOUT_MS,
   STEER_CANCEL_SETTLE_TIMEOUT_MS,
   STEER_RELAY_ACK_TIMEOUT_MS,
   STORAGE_KEY_PREFIX,
+  WARM_SPARE_SLEEP_JUMP_MS,
+  WARM_SPARE_TTL_MS,
+  WATCHDOG_SLEEP_JUMP_MS,
+  WATCHDOG_SLICE_MS,
   PluginDisposedError,
   StaleAcpStartError,
   awaitWithTimeout,
@@ -286,6 +293,43 @@ export function resetSharedCatalogForTests(): void {
   sharedDiscoveryPromise = undefined
 }
 
+const MCP_PRELOAD_TIMEOUT_PATTERN = /preload.*mcp|context deadline exceeded/i
+const TRANSIENT_AUTH_CODES = new Set([
+  "EHOSTUNREACH",
+  "ENOTFOUND",
+  "ECONNRESET",
+  "ETIMEDOUT",
+])
+const AUTH_REJECTION_PATTERN =
+  /\(code\s*(?:401|403|429)\)|RESOURCE_EXHAUSTED|quota|PERMISSION_DENIED|permission denied|unauthori[sz]ed|not authenticated|sign[ -]?in|logged in|login required|forbidden/i
+
+function isMcpPreloadTimeoutError(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err)
+  return MCP_PRELOAD_TIMEOUT_PATTERN.test(message)
+}
+
+/**
+ * Only transient transport/timeout failures during `authenticate()` may be
+ * retried once on a fresh `agy acp` child. Never retry quota, 429, permission
+ * or auth-rejected errors (fast-stop contract).
+ */
+function isTransientAuthFailure(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false
+  const rec = err as {
+    readonly acpTimeout?: unknown
+    readonly acpCode?: unknown
+    readonly code?: unknown
+    readonly cause?: { readonly code?: unknown; readonly acpTimeout?: unknown }
+    readonly message?: unknown
+  }
+  const message = typeof rec.message === "string" ? rec.message : String(err)
+  if (rec.acpCode === 401 || rec.acpCode === 403 || rec.acpCode === 429) return false
+  if (AUTH_REJECTION_PATTERN.test(message)) return false
+  if (rec.acpTimeout === true || rec.cause?.acpTimeout === true) return true
+  const code = rec.code ?? rec.cause?.code
+  return typeof code === "string" && TRANSIENT_AUTH_CODES.has(code)
+}
+
 export class SessionBridgeManager {
   readonly mcpRelay: McpRelayServer
   private sessions = new Map<string, BridgeSession>()
@@ -306,6 +350,7 @@ export class SessionBridgeManager {
   private procAvailableCommandsBySession = new WeakMap<AcpProcess, Map<string, ReadonlySet<string>>>()
   private warmSpare?: WarmSpare
   private warmSpareLock?: Promise<void>
+  private warmSpareEpoch = 0
   /**
    * Flipped to `true` when single-process `agy acp` reports it lacks HTTP MCP
    * support (`agy < 1.5.26` or explicit `mcpCapabilities.http: false`), so
@@ -341,6 +386,13 @@ export class SessionBridgeManager {
   private readonly backgroundTextIdleFlushMs: number
   private readonly backgroundCommandPollMs: number
   private readonly steerRelayAckTimeoutMs: number
+  private readonly cancelSettleTimeoutMs: number
+  private readonly cancelCloseTimeoutMs: number
+  private readonly settlingPromptTimeoutMs: number
+  private readonly warmSpareTtlMs: number
+  private readonly warmSpareSleepJumpMs: number
+  private readonly promptInactivityTimeoutMs: number
+  private readonly watchdogSliceMs: number
   private readonly warnFn: (message: string) => void
   private readonly sessionLease: AcpSessionLeaseManager
   private readonly onProcessExit: () => void
@@ -398,6 +450,18 @@ export class SessionBridgeManager {
       options?.backgroundCommandPollMs ?? 1_000
     this.steerRelayAckTimeoutMs =
       options?.steerRelayAckTimeoutMs ?? STEER_RELAY_ACK_TIMEOUT_MS
+    this.cancelSettleTimeoutMs =
+      options?.cancelSettleTimeoutMs ?? CANCEL_SETTLE_TIMEOUT_MS
+    this.cancelCloseTimeoutMs =
+      options?.cancelCloseTimeoutMs ?? CANCEL_CLOSE_CONFIRM_TIMEOUT_MS
+    this.settlingPromptTimeoutMs =
+      options?.settlingPromptTimeoutMs ?? SETTLING_PROMPT_TIMEOUT_MS
+    this.warmSpareTtlMs = options?.warmSpareTtlMs ?? WARM_SPARE_TTL_MS
+    this.warmSpareSleepJumpMs =
+      options?.warmSpareSleepJumpMs ?? WARM_SPARE_SLEEP_JUMP_MS
+    this.promptInactivityTimeoutMs =
+      options?.promptInactivityTimeoutMs ?? PROMPT_INACTIVITY_TIMEOUT_MS
+    this.watchdogSliceMs = options?.watchdogSliceMs ?? WATCHDOG_SLICE_MS
     this.warnFn = options?.warn ?? ((message) => console.warn(message))
     this.sessionLease = options?.sessionLease ?? new AcpSessionLeaseManager()
     this.onProcessExit = () => {
@@ -763,10 +827,13 @@ export class SessionBridgeManager {
       return undefined
     }
     const mountedNames = new Set(mcpServers.map((srv) => srv.name))
-    const matched = this.pluginConfig.eagerMcpServers
-      .map(name => name === "oc" && relayName ? relayName : name)
-      .filter(name => mountedNames.has(name))
-    return matched.length > 0 ? matched : undefined
+    const matched = new Set<string>()
+    for (const configured of this.pluginConfig.eagerMcpServers) {
+      const isRelayAlias = configured === "oc" || /^oc\d+$/.test(configured)
+      const name = isRelayAlias && relayName ? relayName : configured
+      if (mountedNames.has(name)) matched.add(name)
+    }
+    return matched.size > 0 ? [...matched] : undefined
   }
 
   /**
@@ -893,6 +960,7 @@ export class SessionBridgeManager {
   private ownsTurn(s: BridgeSession, turn: ActiveTurn, detached = false): boolean {
     return !this.disposed && !s.resetLock && s.activeTurn === (detached ? undefined : turn) &&
       (s.interruptGeneration ?? 0) === turn.interruptGeneration &&
+      (s.revertGeneration ?? 0) === (turn.revertGeneration ?? 0) &&
       this.ownsAcpSession(s, { proc: turn.proc, acpSessionId: turn.acpSessionId, generation: turn.acpGeneration })
   }
 
@@ -1064,7 +1132,20 @@ export class SessionBridgeManager {
    */
   async handleSessionRevert(sessionID: string): Promise<void> {
     if (!sessionID || this.disposed) return
+    const fenceRevert = (s: BridgeSession): void => {
+      s.revertedAt = Date.now()
+      s.revertGeneration = (s.revertGeneration ?? 0) + 1
+      this.clearNativeSwarm(s)
+      const turn = s.activeTurn
+      if (turn) {
+        turn.subagentWatcher?.dispose()
+        turn.subagentWatcher = undefined
+        turn.pendingSwarmActions?.clear()
+        turn.preserveNativeAsyncWork = false
+      }
+    }
     const existing = this.sessions.get(sessionID)
+    if (existing) fenceRevert(existing)
     const snap = await snapshotRevertForkBaseline(
       this.ctx,
       (sid) => this.runStorageGet(sid),
@@ -1075,6 +1156,7 @@ export class SessionBridgeManager {
       await this.runStorageRemove(sessionID)
       if (snap.storedId && !this.disposed) {
         const cur = this.getOrCreateSession(sessionID)
+        fenceRevert(cur)
         cur.pendingFreshHandoff = true
         cur.pendingRevertFork = true
         cur.revertForkBaseline = snap.baseline
@@ -1510,6 +1592,7 @@ export class SessionBridgeManager {
     if (existing && !existing.proc.isClosed) return Promise.resolve()
     if (existing) this.warmSpare = undefined
     if (this.warmSpareLock) return this.warmSpareLock
+    const epoch = this.warmSpareEpoch
     const p = (async () => {
       const extraDirs = await this.resolveSessionExtraDirs(this.defaultCwd)
       const dangerouslySkipPermissions = this.pluginConfig.defaultMode === "turbo"
@@ -1562,6 +1645,9 @@ export class SessionBridgeManager {
           await this.authenticateProc(proc)
           if (this.disposed) throw new PluginDisposedError()
           if (proc.isClosed) throw new Error("warmed agy acp closed before use")
+          if (epoch !== this.warmSpareEpoch) {
+            throw new Error("warmed agy acp invalidated before use")
+          }
           this.warmSpare = {
             proc,
             cwd: this.defaultCwd,
@@ -1569,6 +1655,8 @@ export class SessionBridgeManager {
             sandbox,
             processPerSession,
             extraDirsKey,
+            createdAt: Date.now(),
+            createdMonoMs: typeof performance !== "undefined" ? performance.now() : 0,
             holder,
           }
           return proc
@@ -1590,16 +1678,19 @@ export class SessionBridgeManager {
     return this.warmSpareLock
   }
 
-  private async authenticateProc(proc: AcpProcess): Promise<void> {
-    this.capturePlanTier(await proc.authenticate())
+  private async authenticateProc(proc: AcpProcess, signal?: AbortSignal): Promise<void> {
+    this.capturePlanTier(await proc.authenticate(signal ? { signal } : undefined))
   }
 
-  private async initAndAuthProc(proc: AcpProcess): Promise<void> {
-    await proc.initialize()
+  private async initAndAuthProc(proc: AcpProcess, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted()
+    await proc.initialize(signal ? { signal } : undefined)
     this.recordProcAgentVersion(proc)
     if (this.disposed) throw new PluginDisposedError()
-    await this.authenticateProc(proc)
+    signal?.throwIfAborted()
+    await this.authenticateProc(proc, signal)
     if (this.disposed) throw new PluginDisposedError()
+    signal?.throwIfAborted()
   }
 
   private resolveAppliedModelId(
@@ -1834,10 +1925,22 @@ export class SessionBridgeManager {
         if (opts.disposeProc || s.activeTurn) {
           await this.handleInterrupt(sessionID, opts.interruptReason, {
             skipProcCancel: opts.disposeProc,
+            skipCancelEscalation: true,
           })
         }
         const prevAcpSid = s.acpSessionId
         const prevLostAcpSid = s.lostAcpSessionId
+        let escalatedDispose = false
+        const escalateSoftReset = async (): Promise<void> => {
+          escalatedDispose = true
+          const wedged = s.proc
+          s.acpSessionId = undefined
+          s.systemPromptAppendSupported = undefined
+          if (s.settlingPrompt === settlingRef) s.settlingPrompt = undefined
+          if (wedged) await this.disposeProcWithoutCancel(wedged, { owner: s, immediate: true })
+          this.clearBoundAcpState(s, { clearProc: true })
+        }
+        const settlingRef = s.settlingPrompt
         if (opts.disposeProc) {
           this.clearNativeSwarm(s)
           const proc = s.proc
@@ -1848,7 +1951,7 @@ export class SessionBridgeManager {
             await this.disposeProcWithoutCancel(proc, { owner: s })
           }
           for (const pendingOp of [s.compactingPromise, s.nativeUsagePromise]) {
-            if (pendingOp) await awaitWithTimeout(pendingOp, SETTLING_PROMPT_TIMEOUT_MS)
+            if (pendingOp) await awaitWithTimeout(pendingOp, this.settlingPromptTimeoutMs)
           }
           s.lostAcpSessionId = undefined
         } else {
@@ -1858,24 +1961,24 @@ export class SessionBridgeManager {
             } catch {}
           }
           for (const pendingOp of [s.compactingPromise, s.nativeUsagePromise]) {
-            if (pendingOp) await awaitWithTimeout(pendingOp, SETTLING_PROMPT_TIMEOUT_MS)
+            if (pendingOp) await awaitWithTimeout(pendingOp, this.settlingPromptTimeoutMs)
           }
           const settling = s.settlingPrompt
-          if (settling && (await awaitWithTimeout(settling, SETTLING_PROMPT_TIMEOUT_MS))) {
-            const wedged = s.proc
-            if (wedged) await this.disposeProcWithoutCancel(wedged, { owner: s })
-            s.acpSessionId = undefined
-            s.systemPromptAppendSupported = undefined
-            if (s.settlingPrompt === settling) s.settlingPrompt = undefined
+          if (settling && (await awaitWithTimeout(settling, this.settlingPromptTimeoutMs))) {
+            await escalateSoftReset()
           }
-          if (s.proc && !s.proc.isClosed && s.acpSessionId) {
-            try {
-              await s.proc.closeSession(s.acpSessionId)
-            } catch {}
+          if (!escalatedDispose && s.proc && !s.proc.isClosed && s.acpSessionId) {
+            const closeConfirmed = await s.proc
+              .closeSessionConfirmed(s.acpSessionId, { timeoutMs: this.settlingPromptTimeoutMs })
+              .catch(() => false)
+            if (!closeConfirmed) {
+              await escalateSoftReset()
+            }
           }
         }
         const preservedId =
           opts.preserveAcpSession &&
+          !escalatedDispose &&
           !s.deferHandoffStorage &&
           !s.pendingFreshHandoff &&
           !(s.forkPending && !s.forkResolved) &&
@@ -1903,7 +2006,8 @@ export class SessionBridgeManager {
           this.clearBoundAcpState(s)
           this.releaseSessionLease(prevAcpSid, s)
           s.lastError = null
-          s.pendingFreshHandoff = opts.postReset?.pendingFreshHandoff ? true : undefined
+          s.pendingFreshHandoff =
+            opts.postReset?.pendingFreshHandoff || escalatedDispose ? true : undefined
           s.pendingRevertFork = opts.postReset?.pendingRevertFork ? true : undefined
           s.revertForkBaseline = opts.postReset?.revertForkBaseline
           s.deferHandoffStorage = undefined
@@ -2036,6 +2140,7 @@ export class SessionBridgeManager {
     }
     this.clearIdleTextFlushTimer(turn)
     this.clearSteerBackgroundCheckTimer(turn)
+    this.clearPromptWatchdog(turn)
     turn.subagentWatcher?.dispose()
     turn.subagentWatcher = undefined
     this.cancelPendingPermissions(turn)
@@ -2057,6 +2162,109 @@ export class SessionBridgeManager {
       clearTimeout(turn.steerBackgroundCheckTimer)
       turn.steerBackgroundCheckTimer = undefined
     }
+  }
+
+  private clearPromptWatchdog(turn: ActiveTurn): void {
+    if (turn.inactivityTimer) {
+      clearTimeout(turn.inactivityTimer)
+      turn.inactivityTimer = undefined
+    }
+  }
+
+  private schedulePromptWatchdog(s: BridgeSession, turn: ActiveTurn): void {
+    if (
+      this.disposed ||
+      this.promptInactivityTimeoutMs <= 0 ||
+      this.watchdogSliceMs <= 0 ||
+      turn.inactivityTimer ||
+      s.activeTurn !== turn ||
+      turn.finished ||
+      isTurnClosing(turn) ||
+      !this.ownsTurn(s, turn)
+    ) {
+      return
+    }
+    if (turn.inactivityLastTickWall === undefined) turn.inactivityLastTickWall = Date.now()
+    turn.inactivityTimer = setTimeout(() => {
+      turn.inactivityTimer = undefined
+      this.promptWatchdogTick(s, turn)
+    }, this.watchdogSliceMs)
+    turn.inactivityTimer.unref?.()
+  }
+
+  private promptWatchdogTick(s: BridgeSession, turn: ActiveTurn): void {
+    if (
+      this.disposed ||
+      s.activeTurn !== turn ||
+      turn.finished ||
+      isTurnClosing(turn) ||
+      !this.ownsTurn(s, turn)
+    ) {
+      return
+    }
+    const now = Date.now()
+    const last = turn.inactivityLastTickWall ?? now
+    const elapsed = now - last
+    turn.inactivityLastTickWall = now
+    const hostSlept = elapsed - this.watchdogSliceMs > WATCHDOG_SLEEP_JUMP_MS
+    const pausedForHost =
+      turn.pendingMcpCalls.size > 0 ||
+      (turn.pendingPermissionCancels?.size ?? 0) > 0 ||
+      hasPendingInteraction(turn)
+    if (pausedForHost) {
+      turn.inactivitySilenceMs = 0
+    } else if (!hostSlept && !turn.promptSettled) {
+      turn.inactivitySilenceMs = (turn.inactivitySilenceMs ?? 0) + this.watchdogSliceMs
+    }
+    if (
+      this.promptInactivityTimeoutMs > 0 &&
+      !pausedForHost &&
+      (turn.inactivitySilenceMs ?? 0) >= this.promptInactivityTimeoutMs
+    ) {
+      this.handlePromptInactivityTimeout(s, turn)
+      return
+    }
+    this.schedulePromptWatchdog(s, turn)
+  }
+
+  private handlePromptInactivityTimeout(s: BridgeSession, turn: ActiveTurn): void {
+    this.clearPromptWatchdog(turn)
+    const message =
+      `Antigravity ACP prompt timed out after ${Math.round(this.promptInactivityTimeoutMs / 1000)}s without activity; cancelled and retired the wedged session.`
+    const proc = turn.proc
+    const acpSessionId = turn.acpSessionId
+    const generation = s.startGeneration
+    const ownsLive =
+      s.activeTurn === turn &&
+      s.proc === proc &&
+      !proc.isClosed &&
+      s.acpSessionId === acpSessionId &&
+      s.startGeneration === generation
+    if (ownsLive) {
+      try {
+        proc.cancel(acpSessionId)
+      } catch {}
+    }
+    s.interruptGeneration = (s.interruptGeneration ?? 0) + 1
+    turn.finished = true
+    this.drainTurnPendingResources(turn, message)
+    if (ownsLive && s.proc === proc && s.startGeneration === generation) {
+      s.startGeneration++
+      s.pendingFreshHandoff = true
+      s.lastError = message
+      s.settlingPrompt = undefined
+      this.intentionallyDisposed.add(proc)
+      this.activeProcs.delete(proc)
+      this.clearBoundAcpState(s, { clearProc: true })
+      this.releaseSessionLease(acpSessionId, s)
+      void this.disposeProcWithoutCancel(proc, { immediate: true })
+      void this.runStorageRemove(s.sessionID)
+    } else if (s.lastError === null) {
+      s.lastError = message
+    }
+    this.finishControllerWithError(turn, new Error(message))
+    if (s.activeTurn === turn) s.activeTurn = undefined
+    this.notifyChanged(s.sessionID)
   }
 
   private refreshBackgroundCommands(s: BridgeSession, turn: ActiveTurn): boolean {
@@ -2371,7 +2579,7 @@ export class SessionBridgeManager {
   async handleInterrupt(
     sessionID: string,
     reason = "Cancelled",
-    opts?: { readonly skipProcCancel?: boolean },
+    opts?: { readonly skipProcCancel?: boolean; readonly skipCancelEscalation?: boolean },
   ): Promise<void> {
     const s = this.sessions.get(sessionID)
     s?.startupSteers?.clear()
@@ -2404,9 +2612,86 @@ export class SessionBridgeManager {
         turn.proc.cancel(turn.acpSessionId)
       } catch {}
     }
+    if (
+      shouldCancel &&
+      !opts?.skipCancelEscalation &&
+      turn.promptPromise &&
+      !turn.promptSettled
+    ) {
+      this.startCancelSettlementGuard(s, turn, turn.proc, turn.acpSessionId)
+    }
     this.finishControllerWithError(turn, new Error(reason))
     if (s.activeTurn === turn) s.activeTurn = undefined
     this.notifyChanged(sessionID)
+  }
+
+  /**
+   * Bounded post-cancel guard: if `session/cancel` does not settle the live
+   * prompt within `cancelSettleTimeoutMs`, confirm `session/close`; if that
+   * fails, kill the wedged `agy acp` proc and arm a fresh text handoff.
+   * The host stream is already closed so Stop stays responsive.
+   */
+  private startCancelSettlementGuard(
+    s: BridgeSession,
+    turn: ActiveTurn,
+    proc: AcpProcess,
+    acpSessionId: string,
+  ): void {
+    const prompt = turn.promptPromise
+    if (!prompt) return
+    const generation = s.startGeneration
+    const settlingAtStart = s.settlingPrompt
+    const guard = (async () => {
+      const timedOut = await awaitWithTimeout(prompt, this.cancelSettleTimeoutMs, true)
+      if (!timedOut) return
+      if (this.disposed || turn.promptSettled || turn.promptPromise !== prompt) return
+      if (s.proc !== proc || proc.isClosed || s.startGeneration !== generation) return
+      if (typeof proc.closeSessionConfirmed !== "function") return
+      let confirmed = false
+      try {
+        confirmed = await proc.closeSessionConfirmed(acpSessionId, {
+          timeoutMs: this.cancelCloseTimeoutMs,
+        })
+      } catch {
+        confirmed = false
+      }
+      if (confirmed) {
+        // session/close succeeded server-side: keep the live proc but retire
+        // the closed ACP session so the next turn starts fresh with handoff.
+        if (!this.disposed && s.proc === proc && s.startGeneration === generation) {
+          s.startGeneration++
+          s.pendingFreshHandoff = true
+          this.clearBoundAcpState(s)
+          this.releaseSessionLease(acpSessionId, s)
+          if (s.settlingPrompt === settlingAtStart) s.settlingPrompt = undefined
+          s.lastError =
+            "Previous Antigravity prompt did not settle in time; closed the session and started fresh."
+          this.notifyChanged(s.sessionID)
+          await this.runStorageRemove(s.sessionID)
+        }
+        return
+      }
+      if (this.disposed || s.proc !== proc || proc.isClosed || s.startGeneration !== generation) return
+      let settling = s.settlingPrompt
+      if (!settling) {
+        settling = Promise.resolve()
+        s.settlingPrompt = settling
+      }
+      await this.disposeWedgedSettlingProc(s, proc, generation, settling)
+    })()
+    // Preserve any broader settling barrier that waits for older live prompt
+    // RPCs; only install the guard itself when no barrier exists yet.
+    if (settlingAtStart) {
+      void guard.catch(() => {})
+    } else {
+      let barrier!: Promise<void>
+      barrier = guard
+        .catch(() => {})
+        .then(() => {
+          if (s.settlingPrompt === barrier) s.settlingPrompt = undefined
+        })
+      s.settlingPrompt = barrier
+    }
   }
 
   private async disposeWedgedSettlingProc(
@@ -2425,15 +2710,21 @@ export class SessionBridgeManager {
       return
     }
     const wedgedAcpSid = s.acpSessionId
+    // Bump the start generation atomically before any await so concurrent
+    // ensureAcpSession / warmSession calls invalidate instead of observing the
+    // half-reset session (proc cleared, storage still holding the wedged id).
+    s.startGeneration++
+    s.pendingFreshHandoff = true
     this.intentionallyDisposed.add(settlingProc)
     this.activeProcs.delete(settlingProc)
     this.clearBoundAcpState(s, { clearProc: true })
     s.lastError =
       "Previous Antigravity prompt did not settle in time; started a fresh session."
+    this.notifyChanged(s.sessionID)
     // Await the removal so the replacement session below never
     // resumes the wedged id, even if storage is slow.
     await this.runStorageRemove(s.sessionID)
-    await this.disposeSupersededProc(settlingProc)
+    await this.disposeProcWithoutCancel(settlingProc, { owner: s, immediate: true })
     this.releaseSessionLease(wedgedAcpSid, s)
     if (s.settlingPrompt === settling) s.settlingPrompt = undefined
   }
@@ -2767,6 +3058,7 @@ export class SessionBridgeManager {
       readonly swallowRelayStartError?: boolean
       readonly strictLease?: boolean
       readonly onLeased?: (id: string | undefined) => void
+      readonly signal?: AbortSignal
     },
   ): Promise<{
     readonly res: any
@@ -2806,8 +3098,40 @@ export class SessionBridgeManager {
 
     try {
       let retriedLaunch = false
+      let retriedPreload = false
       for (;;) {
-        const res = await proc.newSession(this.buildNewSessionParams(s, launch))
+        let res: any
+        try {
+          const params = this.buildNewSessionParams(s, launch)
+          res = await proc.newSession({
+            ...params,
+            ...(opts.signal ? { signal: opts.signal } : {}),
+          })
+        } catch (err) {
+          if (
+            !retriedPreload &&
+            isMcpPreloadTimeoutError(err) &&
+            launch.relayName &&
+            !proc.isClosed
+          ) {
+            const relayName = launch.relayName
+            const relayOnly = launch.mcpServers.filter((srv) => srv.name === relayName)
+            if (relayOnly.length > 0) {
+              retriedPreload = true
+              this.warnFn(
+                `[opencode-antigravity-acp] session/new MCP preload timed out; retrying once with only the ${relayName} relay server`,
+              )
+              launch = {
+                ...launch,
+                mcpServers: relayOnly,
+                eagerMcpServers: this.eagerMcpServersForLaunch(relayOnly, relayName),
+                attachedServerNames: [],
+              }
+              continue
+            }
+          }
+          throw err
+        }
         const rawId = res?.sessionId ? String(res.sessionId) : undefined
         if (opts.strictLease) {
           candidateId = rawId
@@ -2855,6 +3179,9 @@ export class SessionBridgeManager {
             proc,
             opts.swallowRelayStartError ? { swallowRelayStartError: true } : undefined,
           )
+          // A signature refresh re-evaluates the full server set; reset the
+          // preload fallback budget only if it was not already consumed? Keep
+          // it bounded to one oc-only retry for the whole session/new call.
           opts.checkCurrent()
           continue
         }
@@ -2871,11 +3198,34 @@ export class SessionBridgeManager {
     }
   }
 
+  private isWarmSpareFresh(spare: WarmSpare): boolean {
+    const monoNow = typeof performance !== "undefined" ? performance.now() : 0
+    const wallNow = Date.now()
+    const wallAge = wallNow - spare.createdAt
+    if (this.warmSpareTtlMs > 0 && wallAge > this.warmSpareTtlMs) return false
+    const monoAge = monoNow - spare.createdMonoMs
+    if (wallAge - monoAge > this.warmSpareSleepJumpMs) return false
+    return true
+  }
+
+  private async evictWarmSpare(): Promise<void> {
+    this.warmSpareEpoch++
+    const spare = this.warmSpare
+    if (!spare) return
+    this.warmSpare = undefined
+    if (!spare.proc.isClosed) {
+      await this.disposeProcWithoutCancel(spare.proc, { immediate: true })
+    } else {
+      this.activeProcs.delete(spare.proc)
+    }
+  }
+
   private async refreshAcpSession(
     s: BridgeSession,
     proc: AcpProcess,
     staleId: string,
     checkCurrent: () => void,
+    signal?: AbortSignal,
   ): Promise<boolean> {
     const missing = s.lostAcpSessionId === staleId
     let candidateId: string | undefined
@@ -2912,6 +3262,7 @@ export class SessionBridgeManager {
         onLeased: (id) => {
           candidateId = id
         },
+        signal,
       })
       const launch = created.launch
       leaseConflictWarning = created.leaseConflictWarning
@@ -2965,10 +3316,17 @@ export class SessionBridgeManager {
       readonly retryOnStale?: boolean
       readonly markFreshHandoff?: boolean
       readonly forkPrompt?: LanguageModelV3CallOptions["prompt"]
+      readonly signal?: AbortSignal
     },
   ): Promise<{ proc: AcpProcess; acpSessionId: string; freshSession: boolean }> {
     if (this.disposed) throw new PluginDisposedError()
+    const signal = opts?.signal
+    const throwIfAborted = () => {
+      signal?.throwIfAborted()
+    }
+    throwIfAborted()
     await this.loadPersistedPassthroughMcps()
+    throwIfAborted()
     // Join in-flight work instead of fanning out: every waiter that survives a
     // superseded lock re-reads state, so only one spawner ever exists and no
     // orphan procs are left behind. Each continue follows a settled await, so
@@ -3031,6 +3389,7 @@ export class SessionBridgeManager {
     // must abort before any further side effects (spawn, storage read, resume,
     // session/new), not just before install.
     const throwIfStale = () => {
+      throwIfAborted()
       if (
         s.startGeneration !== startGeneration ||
         s.codeModeEnabled !== startCodeMode ||
@@ -3049,7 +3408,7 @@ export class SessionBridgeManager {
     const startPromise = Promise.resolve().then(async () => {
       if (refresh) {
         const { proc, staleId } = refresh
-        refreshed = await this.refreshAcpSession(s, proc, staleId, () => checkRefresh(proc))
+        refreshed = await this.refreshAcpSession(s, proc, staleId, () => checkRefresh(proc), signal)
         checkRefresh(proc)
         if (refreshed) {
           freshSession = true
@@ -3113,6 +3472,18 @@ export class SessionBridgeManager {
         this.procTurboFlag.set(created, startTurbo)
         return created
       }
+      if (this.warmSpare) {
+        const rawSpare = this.warmSpare
+        if (rawSpare.proc.isClosed || !this.isWarmSpareFresh(rawSpare)) {
+          this.warmSpare = undefined
+          if (rawSpare.proc.isClosed) {
+            this.activeProcs.delete(rawSpare.proc)
+          } else {
+            await this.disposeSupersededProc(rawSpare.proc)
+          }
+          throwIfStale()
+        }
+      }
       const spare = this.warmSpare
       if (s.proc && !s.proc.isClosed) {
         proc = s.proc
@@ -3137,10 +3508,38 @@ export class SessionBridgeManager {
       }
       this.activeProcs.add(proc)
 
+      const initAndAuthWithRecovery = async (candidate: AcpProcess): Promise<AcpProcess> => {
+        try {
+          await this.initAndAuthProc(candidate, signal)
+          return candidate
+        } catch (err) {
+          if (!isTransientAuthFailure(err) || signal?.aborted || this.disposed) throw err
+          // A hung/spawned `agy acp` auth request must not be reused after
+          // host sleep. Kill it immediately and respawn exactly once.
+          this.activeProcs.delete(candidate)
+          this.intentionallyDisposed.add(candidate)
+          await this.disposeProcWithoutCancel(candidate, { immediate: true })
+          throwIfAborted()
+          if (this.disposed) throw new PluginDisposedError()
+          throwIfStale()
+          const replacement = createSessionProc(procUsedProcessPerSession)
+          this.activeProcs.add(replacement)
+          try {
+            await this.initAndAuthProc(replacement, signal)
+            return replacement
+          } catch (retryErr) {
+            this.activeProcs.delete(replacement)
+            this.intentionallyDisposed.add(replacement)
+            await this.disposeProcWithoutCancel(replacement, { immediate: true })
+            throw retryErr
+          }
+        }
+      }
+
       let leasedAcpSessionId: string | undefined
       try {
         if (!claimedSpare && !reusedLiveProc) {
-          await this.initAndAuthProc(proc)
+          proc = await initAndAuthWithRecovery(proc)
         }
         if (this.disposed) throw new PluginDisposedError()
         // Unbounded waits above (initialize/authenticate, possibly gated for a
@@ -3169,7 +3568,7 @@ export class SessionBridgeManager {
           proc = createSessionProc(true)
           procUsedProcessPerSession = true
           this.activeProcs.add(proc)
-          await this.initAndAuthProc(proc)
+          proc = await initAndAuthWithRecovery(proc)
           throwIfStale()
           launch = await this.prepareAcpSessionLaunch(s, proc)
           if (this.disposed) throw new PluginDisposedError()
@@ -3215,6 +3614,7 @@ export class SessionBridgeManager {
                 // Any drift is delivered through the normal prompt deltas.
                 ...(launch.eagerMcpServers ? { eagerMcpServers: launch.eagerMcpServers } : {}),
                 ...(launch.forceAllToolsEager ? { forceAllToolsEager: true } : {}),
+                ...(signal ? { signal } : {}),
               })
               this.capturePlanTier(res)
               throwIfStale()
@@ -3267,6 +3667,7 @@ export class SessionBridgeManager {
                 systemPromptAppend: launch.systemPromptAppend,
                 ...(launch.eagerMcpServers ? { eagerMcpServers: launch.eagerMcpServers } : {}),
                 ...(launch.forceAllToolsEager ? { forceAllToolsEager: true } : {}),
+                ...(signal ? { signal } : {}),
               })
               const id = result?.sessionId
               if (typeof id === "string" && id.trim() && id !== source.id &&
@@ -3334,6 +3735,7 @@ export class SessionBridgeManager {
             onLeased: (id) => {
               leasedAcpSessionId = id
             },
+            signal,
           })
           res = created.res
           launch = created.launch
@@ -3509,17 +3911,19 @@ export class SessionBridgeManager {
       disposedByBridge ||
       this.disposed ||
       this.intentionallyDisposed.has(proc) ||
-      (s.proc && s.proc !== proc)
+      !s.proc ||
+      s.proc !== proc
     ) {
       return
     }
     const exitedAcpSid = s.acpSessionId
+    const hadActiveTurn = Boolean(s.activeTurn)
     s.lastError = `agy acp exited (code=${code}, signal=${signal})${tail ? `: ${tail.split("\n").at(-1)}` : ""}`
     s.completedAcpTurn = undefined
     this.clearBoundAcpState(s, { preservePendingLegacy: true })
     this.releaseSessionLease(exitedAcpSid, s)
     s.settlingPrompt = undefined
-    s.pendingFreshHandoff = undefined
+    s.pendingFreshHandoff = hadActiveTurn ? true : undefined
     if (s.activeTurn) {
       const turn = s.activeTurn
       turn.finished = true
@@ -3530,6 +3934,9 @@ export class SessionBridgeManager {
       )
       turn.bufferedParts.length = 0
       s.activeTurn = undefined
+    }
+    if (hadActiveTurn) {
+      void this.runStorageRemove(s.sessionID)
     }
     if (s.proc === proc) s.proc = undefined
     this.notifyChanged(s.sessionID)
@@ -4210,6 +4617,9 @@ export class SessionBridgeManager {
     errorText: string,
     opts: { readonly fallbackModelId?: string; readonly fromStreamChunk: boolean },
   ): void {
+    // A warmed spare may have authenticated with the same stale credentials or
+    // hit the same upstream failure; never claim it after an API error.
+    void this.evictWarmSpare().catch(() => {})
     turn.finished = true
     if (isGlobalBreakerError(errorText)) {
       // Fatal/auth-level: trip the global breaker and tear the session down.
@@ -4266,7 +4676,10 @@ export class SessionBridgeManager {
   }
 
   private handleAcpUpdate(s: BridgeSession, update: AcpSessionUpdate): void {
-    if (s.activeTurn) s.activeTurn.promptActivity = true
+    if (s.activeTurn) {
+      s.activeTurn.promptActivity = true
+      s.activeTurn.inactivitySilenceMs = 0
+    }
     const kind = update.sessionUpdate
     if (kind === "available_commands_update") {
       const names = extractAvailableCommandNames(update)
@@ -5395,7 +5808,10 @@ export class SessionBridgeManager {
 
         let ensured: { proc: AcpProcess; acpSessionId: string; freshSession: boolean }
         try {
-          ensured = await bridge.ensureAcpSession(s, { forkPrompt: input.prompt })
+          ensured = await bridge.ensureAcpSession(s, {
+            forkPrompt: input.prompt,
+            signal: options.abortSignal,
+          })
         } catch (err) {
           if (err instanceof PluginDisposedError || bridge.disposed) {
             return { stream: createDisposedStream() }
@@ -5420,7 +5836,10 @@ export class SessionBridgeManager {
           const owner = { proc, acpSessionId, generation: ensuredGeneration }
           if (!bridge.markAcpSessionLost(s, owner) || !replay || recoveredMissingSession) return false
           recoveredMissingSession = true
-          const replacement = await bridge.ensureAcpSession(s, { retryOnStale: false })
+          const replacement = await bridge.ensureAcpSession(s, {
+            retryOnStale: false,
+            signal: options.abortSignal,
+          })
           if (s.startGeneration !== owner.generation || s.activeTurn !== turn ||
             s.resetLock || bridge.disposed || options.abortSignal?.aborted ||
             (turn && isTurnClosing(turn))) return false
@@ -5488,7 +5907,10 @@ export class SessionBridgeManager {
           }
         }
         const retryStaleInstall = async (): Promise<void> => {
-          const retry = await bridge.ensureAcpSession(s, { forkPrompt: input.prompt })
+          const retry = await bridge.ensureAcpSession(s, {
+            forkPrompt: input.prompt,
+            signal: options.abortSignal,
+          })
           proc = retry.proc
           acpSessionId = retry.acpSessionId
           freshSession = freshSession || retry.freshSession
@@ -5516,7 +5938,10 @@ export class SessionBridgeManager {
           options.abortSignal?.throwIfAborted()
           if (deferredOutcome.unsupported) {
             await bridge.softResetForHandoff(sessionID, { expectedOwner: acpSessionId })
-            const rotated = await bridge.ensureAcpSession(s, { forkPrompt: input.prompt })
+            const rotated = await bridge.ensureAcpSession(s, {
+              forkPrompt: input.prompt,
+              signal: options.abortSignal,
+            })
             proc = rotated.proc
             acpSessionId = rotated.acpSessionId
             freshSession = rotated.freshSession
@@ -5669,11 +6094,13 @@ export class SessionBridgeManager {
           acpSessionId,
           acpGeneration: ensuredGeneration,
           interruptGeneration: s.interruptGeneration ?? 0,
+          revertGeneration: s.revertGeneration ?? 0,
           nativeToolCallCount: 0,
           promptUsages: [],
         }
         s.activeTurn = turn
         bridge.notifyChanged(sessionID)
+        bridge.schedulePromptWatchdog(s, turn)
 
         const stream = bridge.createBoundStream(s, turn, options.abortSignal, () => {
           // On native steer the new RPC takes over before the previous one
@@ -5848,11 +6275,15 @@ export class SessionBridgeManager {
             }
             turn.forkMessageId = undefined
             turn.promptSettled = false
+            turn.inactivitySilenceMs = 0
             const previous = turn.promptPromise && live.get(turn.promptPromise)
             if (!previous) completedPredecessor = false
             const usage = beginPromptUsage(turn, previous?.usage)
             const attemptProc = proc
-            const pending = proc.prompt(acpSessionId, blocks)
+            const promptSignal = request?.queued ? undefined : options.abortSignal
+            const pending = promptSignal
+              ? proc.prompt(acpSessionId, blocks, { signal: promptSignal })
+              : proc.prompt(acpSessionId, blocks)
             if (request && (!turn.promptPromise || request.queued)) {
               acknowledgePromptInput(s, request.queued?.input ?? input)
               turn.queuedInput = undefined

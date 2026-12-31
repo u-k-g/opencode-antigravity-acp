@@ -48,7 +48,7 @@ test("skips non-HTTP targets without leaving a stale target or breaking HTTP red
     expect(redirected.status).toBe(200)
     expect(await redirected.json()).toEqual({ ok: true })
 
-    expect(relay.registerHttpProxy("upstream", { url: "file:///etc/hosts" })).toBe(proxy)
+    expect(relay.registerHttpProxy("upstream", { url: "file:///etc/hosts" })).toBeUndefined()
     const rejected = await fetch(proxy, { headers: { Authorization: `Bearer ${relay.token}` } })
     expect(rejected.status).toBe(404)
     expect(await rejected.json()).toEqual({ error: "Proxy target not found" })

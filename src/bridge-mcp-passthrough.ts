@@ -1,3 +1,6 @@
+import crypto from "node:crypto"
+import os from "node:os"
+import path from "node:path"
 import type { Plugin } from "@opencode/plugin/effect"
 import { Effect } from "effect"
 import type { AcpMcpServer, AcpProcess } from "./acp-client.js"
@@ -26,7 +29,12 @@ import {
 } from "./config.js"
 import { ACP_PROVIDER_ID } from "./history-sanitizer.js"
 import { apiInstructionsSignature } from "./host-instructions.js"
-import { validUpstreamHeader, type McpRelayServer, type McpToolDescriptor } from "./mcp-relay.js"
+import {
+  proxyTargetKey,
+  validUpstreamHeader,
+  type McpRelayServer,
+  type McpToolDescriptor,
+} from "./mcp-relay.js"
 import type { AcpMcpPassthroughMode } from "./rpc.js"
 
 export interface ResolvedPassthroughMcpEntry {
@@ -62,6 +70,32 @@ export interface BridgeMcpPassthroughHost {
   readonly replacePassthroughMcpNames: (names: Set<string>) => void
   readonly getPassthroughLoadPromise: () => Promise<void> | null | undefined
   readonly setPassthroughLoadPromise: (p: Promise<void> | null | undefined) => void
+  /** Optional override for tests; defaults to 5s. */
+  readonly agyMcpDiscoveryCacheTtlMs?: number
+}
+
+export const AGY_MCP_DISCOVERY_CACHE_TTL_MS = 5_000
+
+interface AgyMcpDiscoveryCacheEntry {
+  readonly result: DiscoveredAgyMcpServers
+  readonly expiresAt: number
+}
+
+const agyMcpDiscoveryCache = new Map<string, AgyMcpDiscoveryCacheEntry>()
+
+export function clearAgyMcpDiscoveryCache(cwd?: string): void {
+  if (cwd === undefined) {
+    agyMcpDiscoveryCache.clear()
+    return
+  }
+  const prefix = `${path.resolve(cwd)}\u0000`
+  for (const key of [...agyMcpDiscoveryCache.keys()]) {
+    if (key.startsWith(prefix)) agyMcpDiscoveryCache.delete(key)
+  }
+}
+
+export function proxyScopeKeyForCwd(cwd: string): string {
+  return crypto.createHash("sha256").update(cwd).digest("hex").slice(0, 16)
 }
 
 function sanitizeMcpToolName(name: string, used: Set<string>): string {
@@ -214,12 +248,15 @@ export function hasActiveHttpPassthrough(resolved: ResolvedPassthroughMcps): boo
 }
 
 function safeDiscoverAgyMcps(
-  discoverAgyMcpsOverride: ((cwd: string) => readonly AgyMcpServerDescriptor[]) | undefined,
+  host: Pick<
+    BridgeMcpPassthroughHost,
+    "discoverAgyMcpsOverride" | "agyMcpDiscoveryCacheTtlMs"
+  >,
   cwd: string,
 ): DiscoveredAgyMcpServers {
   try {
-    if (discoverAgyMcpsOverride) {
-      const discovered = discoverAgyMcpsOverride(cwd)
+    if (host.discoverAgyMcpsOverride) {
+      const discovered = host.discoverAgyMcpsOverride(cwd)
       if (!Array.isArray(discovered)) return { active: [], disabled: [] }
       const active: AgyMcpServerDescriptor[] = []
       const disabled: AgyMcpServerDescriptor[] = []
@@ -229,7 +266,26 @@ function safeDiscoverAgyMcps(
       }
       return { active, disabled }
     }
-    return discoverAgyMcpServers({ cwd })
+    const configuredTtl = host.agyMcpDiscoveryCacheTtlMs
+    const ttlMs =
+      typeof configuredTtl === "number" && Number.isFinite(configuredTtl) && configuredTtl >= 0
+        ? configuredTtl
+        : AGY_MCP_DISCOVERY_CACHE_TTL_MS
+    if (ttlMs === 0) {
+      return discoverAgyMcpServers({ cwd })
+    }
+    const cacheKey = `${path.resolve(cwd)}\u0000${os.homedir()}`
+    const now = Date.now()
+    const cached = agyMcpDiscoveryCache.get(cacheKey)
+    if (cached && cached.expiresAt > now) return cached.result
+    const result = discoverAgyMcpServers({ cwd })
+    agyMcpDiscoveryCache.set(cacheKey, { result, expiresAt: now + ttlMs })
+    if (agyMcpDiscoveryCache.size > 128) {
+      for (const [key, entry] of agyMcpDiscoveryCache) {
+        if (entry.expiresAt <= now) agyMcpDiscoveryCache.delete(key)
+      }
+    }
+    return result
   } catch {
     return { active: [], disabled: [] }
   }
@@ -296,7 +352,7 @@ export function resolveEffectivePassthroughMcps(
   cwd: string,
 ): ResolvedPassthroughMcps {
   const mode = host.getMcpPassthroughMode()
-  const discoveredAgy = safeDiscoverAgyMcps(host.discoverAgyMcpsOverride, cwd)
+  const discoveredAgy = safeDiscoverAgyMcps(host, cwd)
   const agyServers = discoveredAgy.active
   const agyDisabledServers = discoveredAgy.disabled
   const entries: ResolvedPassthroughMcpEntry[] = []
@@ -360,7 +416,7 @@ export function syncHttpProxyTargets(
   preResolvedCwd?: string,
   preResolved?: ResolvedPassthroughMcps,
 ): void {
-  const activeNames = new Set<string>()
+  const activeKeys = new Set<string>()
   const cwds = new Set<string>()
   if (preResolvedCwd) cwds.add(preResolvedCwd)
   for (const s of host.sessions.values()) {
@@ -372,23 +428,28 @@ export function syncHttpProxyTargets(
 
   const relayStarted = host.mcpRelay.isStarted()
   for (const cwd of cwds) {
+    const scopeKey = proxyScopeKeyForCwd(cwd)
     const resolved =
       preResolved && preResolvedCwd === cwd
         ? preResolved
         : resolveEffectivePassthroughMcps(host, cwd)
     for (const srv of resolved.activeAcpServers) {
       if ("type" in srv && srv.type === "http") {
-        activeNames.add(srv.name)
+        activeKeys.add(proxyTargetKey(srv.name, scopeKey))
         if (relayStarted) {
-          host.mcpRelay.registerHttpProxy(srv.name, {
-            url: srv.url,
-            headers: srv.headers,
-          })
+          host.mcpRelay.registerHttpProxy(
+            srv.name,
+            {
+              url: srv.url,
+              headers: srv.headers,
+            },
+            scopeKey,
+          )
         }
       }
     }
   }
-  host.mcpRelay.syncHttpProxies(activeNames)
+  host.mcpRelay.syncHttpProxies(activeKeys)
 }
 
 export function ensureFreshDescriptors(
@@ -531,12 +592,18 @@ export function buildMcpServersForSession(
     })
   }
   const relayStarted = host.mcpRelay.isStarted()
+  const scopeKey = proxyScopeKeyForCwd(cwd)
   for (const srv of resolved.activeAcpServers) {
     if ("type" in srv && srv.type === "http" && relayStarted) {
-      const proxyUrl = host.mcpRelay.registerHttpProxy(srv.name, {
-        url: srv.url,
-        headers: srv.headers,
-      })
+      const proxyUrl = host.mcpRelay.registerHttpProxy(
+        srv.name,
+        {
+          url: srv.url,
+          headers: srv.headers,
+        },
+        scopeKey,
+      )
+      if (!proxyUrl) continue
       servers.push({
         type: "http",
         name: srv.name,

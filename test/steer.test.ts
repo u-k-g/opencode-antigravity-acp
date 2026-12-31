@@ -1724,9 +1724,12 @@ describe("index.ts inbox steer event subscription", () => {
       const { stream } = scenario === "interrupted"
         ? await lm.doStream({ headers, prompt: [{ role: "user", content: [{ type: "text", text: "New request" }] }] })
         : await opening
-      expect(proc.promptCalls).toHaveLength(scenario === "promoted" ? 0 : 1)
-      expect(proc.cancelCalls).toHaveLength(0)
-      proc.promptCalls[0]?.settle.resolve({ stopReason: "end_turn" })
+      // Aborting startup disposes the in-flight proc, so the interrupted
+      // scenario continues on the replacement proc spawned by the new request.
+      const activeProc = scenario === "interrupted" ? handles.at(-1)! : proc
+      expect(activeProc.promptCalls).toHaveLength(scenario === "promoted" ? 0 : 1)
+      expect(activeProc.cancelCalls).toHaveLength(0)
+      activeProc.promptCalls[0]?.settle.resolve({ stopReason: "end_turn" })
       expect((await readAllParts(stream)).at(-1).finishReason).toEqual(
         scenario === "promoted"
           ? { unified: "tool-calls", raw: "steered" }

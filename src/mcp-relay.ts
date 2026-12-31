@@ -29,6 +29,10 @@ export interface McpRelayHandlers {
     signal: AbortSignal,
   ) => Promise<McpCallToolResult>
   readonly onProxyAuthStateChanged?: (name: string, authRequired: boolean) => void
+  /** Upstream proxy timeout for preload requests (`initialize` / `tools/list`). Defaults to 3500ms. */
+  readonly proxyPreloadTimeoutMs?: number
+  /** Upstream proxy timeout for `tools/call` request headers. Defaults to 30000ms. */
+  readonly proxyToolCallTimeoutMs?: number
 }
 
 export interface McpHttpProxyTarget {
@@ -38,6 +42,18 @@ export interface McpHttpProxyTarget {
 
 const ALWAYS_LOAD_RELAY_TOOLS = new Set(["execute", "subagent"])
 const MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024
+export const DEFAULT_PROXY_PRELOAD_TIMEOUT_MS = 3_500
+export const DEFAULT_PROXY_TOOL_CALL_TIMEOUT_MS = 30_000
+
+/** Internal target/url key for an upstream MCP proxy, optionally scoped by cwd/session. */
+export function proxyTargetKey(name: string, scopeKey?: string): string {
+  return scopeKey ? `${scopeKey}\u0000${name}` : name
+}
+
+function proxyNameFromKey(key: string): string {
+  const idx = key.lastIndexOf("\u0000")
+  return idx === -1 ? key : key.slice(idx + 1)
+}
 
 const SCHEMA_MAP_KEYS = new Set([
   "properties",
@@ -444,17 +460,31 @@ function getJsonRpcId(id: unknown): JsonRpcId {
   return typeof id === "string" || typeof id === "number" ? id : null
 }
 
-function inspectProxyRequestBody(body: Buffer): { isToolsList: boolean; id: JsonRpcId } {
+function inspectProxyRequestBody(body: Buffer): {
+  isToolsList: boolean
+  id: JsonRpcId
+  method?: string
+} {
   try {
     const parsed: unknown = JSON.parse(body.toString("utf8"))
     if (Array.isArray(parsed)) {
+      const methods = parsed
+        .filter(isPlainRecord)
+        .map((item) => (typeof item.method === "string" ? item.method : undefined))
+      const firstMethod = methods.find((m): m is string => typeof m === "string")
+      const method = methods.includes("tools/call") ? "tools/call" : firstMethod
       return {
-        isToolsList: parsed.some((item) => isPlainRecord(item) && item.method === "tools/list"),
+        isToolsList: methods.includes("tools/list"),
         id: null,
+        ...(method ? { method } : {}),
       }
     }
     if (isPlainRecord(parsed)) {
-      return { isToolsList: parsed.method === "tools/list", id: getJsonRpcId(parsed.id) }
+      return {
+        isToolsList: parsed.method === "tools/list",
+        id: getJsonRpcId(parsed.id),
+        ...(typeof parsed.method === "string" ? { method: parsed.method } : {}),
+      }
     }
   } catch {
     // Forward non-JSON bodies unchanged.
@@ -477,7 +507,7 @@ async function readRequestBody(req: http.IncomingMessage, limit: number): Promis
   return Buffer.concat(chunks, size)
 }
 
-function sendRequestTooLarge(res: http.ServerResponse): void {
+function sendRequestTooLarge(req: http.IncomingMessage, res: http.ServerResponse): void {
   const body = Buffer.from(JSON.stringify({
     jsonrpc: "2.0",
     id: null,
@@ -488,17 +518,82 @@ function sendRequestTooLarge(res: http.ServerResponse): void {
     "Content-Length": String(body.byteLength),
     Connection: "close",
   })
-  res.end(body)
+  res.end(body, () => {
+    if (req.complete) return
+    const socket = req.socket ?? res.socket
+    if (!socket || socket.destroyed) return
+    socket.end()
+  })
 }
 
-function createResponseAbortScope(res: http.ServerResponse) {
+function createResponseAbortScope(res: http.ServerResponse, req?: http.IncomingMessage) {
   const controller = new AbortController()
-  const onClose = () => {
-    if (!res.writableFinished) controller.abort()
+  const abort = () => {
+    if (!controller.signal.aborted) controller.abort()
   }
+  const onClose = () => {
+    if (!res.writableFinished) abort()
+  }
+  const onAborted = () => abort()
+  const onSocketClose = () => abort()
+  const onSocketError = () => abort()
+  const socket = req?.socket ?? res.socket
   res.once("close", onClose)
-  if (res.destroyed) onClose()
-  return { signal: controller.signal, dispose: () => res.off("close", onClose) }
+  req?.once("aborted", onAborted)
+  if (socket) {
+    socket.once("close", onSocketClose)
+    socket.once("error", onSocketError)
+  }
+  if (res.destroyed || req?.aborted || socket?.destroyed) abort()
+  return {
+    signal: controller.signal,
+    dispose: () => {
+      res.off("close", onClose)
+      req?.off("aborted", onAborted)
+      if (socket) {
+        socket.off("close", onSocketClose)
+        socket.off("error", onSocketError)
+      }
+    },
+  }
+}
+
+function createProxyDeadline(
+  clientSignal: AbortSignal,
+  timeoutMs: number,
+): {
+  readonly signal: AbortSignal
+  readonly detachTimeout: () => void
+  readonly dispose: () => void
+} {
+  const controller = new AbortController()
+  const timeoutSignal = AbortSignal.timeout(timeoutMs)
+  const onClientAbort = () => {
+    if (!controller.signal.aborted) controller.abort(clientSignal.reason)
+  }
+  const onTimeout = () => {
+    if (!controller.signal.aborted) controller.abort(timeoutSignal.reason)
+  }
+  if (clientSignal.aborted) {
+    controller.abort(clientSignal.reason)
+  } else {
+    clientSignal.addEventListener("abort", onClientAbort, { once: true })
+  }
+  if (!controller.signal.aborted) {
+    if (timeoutSignal.aborted) {
+      controller.abort(timeoutSignal.reason)
+    } else {
+      timeoutSignal.addEventListener("abort", onTimeout, { once: true })
+    }
+  }
+  return {
+    signal: controller.signal,
+    detachTimeout: () => timeoutSignal.removeEventListener("abort", onTimeout),
+    dispose: () => {
+      clientSignal.removeEventListener("abort", onClientAbort)
+      timeoutSignal.removeEventListener("abort", onTimeout)
+    },
+  }
 }
 
 function buildProxyResponseHeaders(upstreamHeaders: Headers): Record<string, string | string[]> {
@@ -565,12 +660,19 @@ export class McpRelayServer {
   }
 
   isStarted(): boolean {
-    return this.started && this.port > 0
+    return this.started && this.port > 0 && Boolean(this.server?.listening)
   }
 
   async start(): Promise<void> {
-    if (this.started && this.port > 0) return
+    if (this.isStarted()) return
     if (this.startPromise) return this.startPromise
+
+    // A dead listener (for example after sleep/wake) can leave stale state behind.
+    this.started = false
+    this.port = 0
+    this.server = undefined
+    this.proxyTargets.clear()
+    this.proxyAuthRequired.clear()
 
     const gen = ++this.generation
     const server = http.createServer((req, res) => {
@@ -637,10 +739,33 @@ export class McpRelayServer {
 
         this.port = addr.port
         this.started = true
+        this.attachRuntimeHealthListeners(server)
         resolve()
       })
     })
     return this.startPromise
+  }
+
+  private attachRuntimeHealthListeners(server: http.Server): void {
+    const onClose = () => {
+      if (this.server !== server) return
+      this.server = undefined
+      this.started = false
+      this.port = 0
+      this.proxyTargets.clear()
+      this.proxyAuthRequired.clear()
+    }
+    const onError = (err: Error) => {
+      if (this.server !== server) return
+      this.handlers.warn?.(`[antigravity-acp] MCP relay listener error: ${err.message}`)
+      onClose()
+      try {
+        ;(server as any).closeAllConnections?.()
+        server.close()
+      } catch {}
+    }
+    server.on("close", onClose)
+    server.on("error", onError)
   }
 
   urlForSession(sessionID: string): string {
@@ -650,16 +775,24 @@ export class McpRelayServer {
     return `http://127.0.0.1:${this.port}/mcp/${encodeURIComponent(sessionID)}`
   }
 
-  registerHttpProxy(name: string, target: McpHttpProxyTarget): string {
+  private proxyUrl(key: string, scopeKey?: string): string {
+    const encodedName = encodeURIComponent(key)
+    return scopeKey
+      ? `http://127.0.0.1:${this.port}/proxy/${encodeURIComponent(scopeKey)}/${encodedName}`
+      : `http://127.0.0.1:${this.port}/proxy/${encodedName}`
+  }
+
+  registerHttpProxy(name: string, target: McpHttpProxyTarget, scopeKey?: string): string | undefined {
     if (!this.started || !this.port) {
       throw new Error("McpRelayServer has not started")
     }
-    const proxyUrl = `http://127.0.0.1:${this.port}/proxy/${encodeURIComponent(name)}`
+    const key = proxyTargetKey(name, scopeKey)
     const url = target.url
     if (!isMcpHttpUrl(url)) {
-      this.unregisterHttpProxy(name)
-      return proxyUrl
+      this.unregisterHttpProxy(name, scopeKey)
+      return undefined
     }
+    const proxyUrl = this.proxyUrl(name, scopeKey)
     const headers = target.headers?.filter(validUpstreamHeader)
     const nextTarget: McpHttpProxyTarget = {
       url,
@@ -667,7 +800,7 @@ export class McpRelayServer {
         ? { headers: headers.map((h) => ({ name: h.name, value: h.value })) }
         : {}),
     }
-    const prevTarget = this.proxyTargets.get(name)
+    const prevTarget = this.proxyTargets.get(key)
     if (
       prevTarget &&
       prevTarget.url === nextTarget.url &&
@@ -678,55 +811,93 @@ export class McpRelayServer {
     if (headers?.length !== target.headers?.length) {
       this.handlers.warn?.("[antigravity-acp] Ignored invalid, oversized or transport-managed MCP request headers.")
     }
-    this.proxyTargets.set(name, nextTarget)
+    this.proxyTargets.set(key, nextTarget)
     if (prevTarget) {
-      this.setProxyAuthRequired(name, false)
+      this.setProxyAuthRequired(key, false)
     }
     return proxyUrl
   }
 
-  unregisterHttpProxy(name: string): void {
+  unregisterHttpProxy(name: string, scopeKey?: string): void {
+    if (scopeKey !== undefined) {
+      const key = proxyTargetKey(name, scopeKey)
+      this.proxyTargets.delete(key)
+      this.setProxyAuthRequired(key, false)
+      return
+    }
     this.proxyTargets.delete(name)
     this.setProxyAuthRequired(name, false)
+    for (const key of [...this.proxyTargets.keys()]) {
+      if (proxyNameFromKey(key) === name) {
+        this.proxyTargets.delete(key)
+        this.setProxyAuthRequired(key, false)
+      }
+    }
   }
 
-  syncHttpProxies(activeNames: ReadonlySet<string>): void {
+  /**
+   * Keep only proxy targets whose name/key is active. Active entries can be
+   * plain names (unscoped) or `proxyTargetKey(name, scopeKey)` keys. When
+   * `scopeKey` is given, plain names are mapped into that scope.
+   */
+  syncHttpProxies(activeNames: ReadonlySet<string>, scopeKey?: string): void {
+    const activeKeys = scopeKey
+      ? new Set([...activeNames].map((name) => proxyTargetKey(name, scopeKey)))
+      : activeNames
+    // Accept both exact scoped keys and plain server names (legacy callers).
+    const isActive = (key: string) =>
+      activeKeys.has(key) || activeKeys.has(proxyNameFromKey(key))
     for (const key of this.proxyTargets.keys()) {
-      if (!activeNames.has(key)) {
+      if (!isActive(key)) {
         this.proxyTargets.delete(key)
         this.setProxyAuthRequired(key, false)
       }
     }
     for (const key of [...this.proxyAuthRequired]) {
-      if (!activeNames.has(key)) {
+      if (!isActive(key)) {
         this.setProxyAuthRequired(key, false)
       }
     }
   }
 
-  getHttpProxyTarget(name: string): McpHttpProxyTarget | undefined {
-    return this.proxyTargets.get(name)
+  getHttpProxyTarget(name: string, scopeKey?: string): McpHttpProxyTarget | undefined {
+    if (scopeKey !== undefined) return this.proxyTargets.get(proxyTargetKey(name, scopeKey))
+    const exact = this.proxyTargets.get(name)
+    if (exact) return exact
+    for (const [key, target] of this.proxyTargets) {
+      if (proxyNameFromKey(key) === name) return target
+    }
+    return undefined
   }
 
-  isHttpProxyAuthRequired(name: string): boolean {
-    return this.proxyAuthRequired.has(name)
+  isHttpProxyAuthRequired(name: string, scopeKey?: string): boolean {
+    if (scopeKey !== undefined) return this.proxyAuthRequired.has(proxyTargetKey(name, scopeKey))
+    if (this.proxyAuthRequired.has(name)) return true
+    for (const key of this.proxyAuthRequired) {
+      if (proxyNameFromKey(key) === name) return true
+    }
+    return false
   }
 
   getAuthRequiredHttpProxies(): ReadonlySet<string> {
-    return new Set(this.proxyAuthRequired)
+    const names = new Set<string>()
+    for (const key of this.proxyAuthRequired) {
+      names.add(proxyNameFromKey(key))
+    }
+    return names
   }
 
-  private setProxyAuthRequired(name: string, authRequired: boolean): void {
-    const had = this.proxyAuthRequired.has(name)
+  private setProxyAuthRequired(key: string, authRequired: boolean): void {
+    const had = this.proxyAuthRequired.has(key)
     if (authRequired) {
       if (had) return
-      this.proxyAuthRequired.add(name)
+      this.proxyAuthRequired.add(key)
     } else {
       if (!had) return
-      this.proxyAuthRequired.delete(name)
+      this.proxyAuthRequired.delete(key)
     }
     try {
-      this.handlers.onProxyAuthStateChanged?.(name, authRequired)
+      this.handlers.onProxyAuthStateChanged?.(proxyNameFromKey(key), authRequired)
     } catch {}
   }
 
@@ -784,17 +955,24 @@ export class McpRelayServer {
       const parsedUrl = new URL(rawUrl, "http://127.0.0.1")
       const pathname = parsedUrl.pathname
 
+      const scopedProxyMatch = /^\/proxy\/([^/]+)\/([^/]+)$/.exec(pathname)
       const proxyMatch = /^\/proxy\/([^/]+)$/.exec(pathname)
-      if (proxyMatch) {
-        let serverName: string
+      if (scopedProxyMatch || proxyMatch) {
+        let proxyKey: string
         try {
-          serverName = decodeURIComponent(proxyMatch[1])
+          if (scopedProxyMatch) {
+            const scopeKey = decodeURIComponent(scopedProxyMatch[1])
+            const serverName = decodeURIComponent(scopedProxyMatch[2])
+            proxyKey = proxyTargetKey(serverName, scopeKey)
+          } else {
+            proxyKey = decodeURIComponent(proxyMatch![1])
+          }
         } catch {
           res.writeHead(400, { "Content-Type": "application/json" })
           res.end(JSON.stringify({ error: "Invalid proxy path" }))
           return
         }
-        await this.handleHttpProxy(req, res, serverName, parsedUrl.search)
+        await this.handleHttpProxy(req, res, proxyKey, parsedUrl.search)
         return
       }
 
@@ -822,11 +1000,11 @@ export class McpRelayServer {
         return
       }
 
-      abortScope = createResponseAbortScope(res)
+      abortScope = createResponseAbortScope(res, req)
       const body = await readRequestBody(req, MAX_REQUEST_BODY_BYTES)
       if (abortScope.signal.aborted || res.destroyed) return
       if (body === undefined) {
-        sendRequestTooLarge(res)
+        sendRequestTooLarge(req, res)
         return
       }
       let msg: any
@@ -918,13 +1096,25 @@ export class McpRelayServer {
     }
   }
 
+  private proxyTimeoutMs(isToolCall: boolean): number {
+    const configured = isToolCall
+      ? this.handlers.proxyToolCallTimeoutMs
+      : this.handlers.proxyPreloadTimeoutMs
+    const fallback = isToolCall
+      ? DEFAULT_PROXY_TOOL_CALL_TIMEOUT_MS
+      : DEFAULT_PROXY_PRELOAD_TIMEOUT_MS
+    return typeof configured === "number" && Number.isFinite(configured) && configured >= 0
+      ? configured
+      : fallback
+  }
+
   private async handleHttpProxy(
     req: http.IncomingMessage,
     res: http.ServerResponse,
-    serverName: string,
+    proxyKey: string,
     incomingSearch: string,
   ): Promise<void> {
-    const target = this.proxyTargets.get(serverName)
+    const target = this.proxyTargets.get(proxyKey)
     if (!target) {
       res.writeHead(404, { "Content-Type": "application/json" })
       res.end(JSON.stringify({ error: "Proxy target not found" }))
@@ -976,34 +1166,44 @@ export class McpRelayServer {
       ),
     )
 
-    const abortScope = createResponseAbortScope(res)
+    const abortScope = createResponseAbortScope(res, req)
+    let deadline: ReturnType<typeof createProxyDeadline> | undefined
     let requestId: JsonRpcId = null
     try {
       const bodyBuf = method === "POST" ? await readRequestBody(req, MAX_REQUEST_BODY_BYTES) : undefined
       if (abortScope.signal.aborted || res.destroyed) return
       if (method === "POST" && bodyBuf === undefined) {
-        sendRequestTooLarge(res)
+        sendRequestTooLarge(req, res)
         return
       }
       const request = bodyBuf === undefined ? undefined : inspectProxyRequestBody(bodyBuf)
       requestId = request?.id ?? null
+      const rpcMethod = request?.method
+      const isToolCall = rpcMethod === "tools/call"
+      const timeoutMs = this.proxyTimeoutMs(isToolCall)
+      // Preload responses must complete within the timeout, including their
+      // body. Streaming tool calls / GET SSE only need the upstream to respond
+      // within the header timeout, then keep streaming.
+      const boundBody = Boolean(request?.isToolsList) || rpcMethod === "initialize"
+      deadline = createProxyDeadline(abortScope.signal, timeoutMs)
 
       const upstreamRes = await fetch(upstreamUrl.toString(), {
         method,
         headers: upstreamHeaders,
         body: bodyBuf !== undefined ? new Uint8Array(bodyBuf) : undefined,
-        signal: abortScope.signal,
+        signal: deadline.signal,
         redirect: "follow",
       })
+      if (!boundBody) deadline.detachTimeout()
 
-      if (this.proxyTargets.get(serverName) === target) {
+      if (this.proxyTargets.get(proxyKey) === target) {
         if (
           upstreamRes.status === 401 &&
           (upstreamRes.headers.has("www-authenticate") || !hasStaticAuthHeader)
         ) {
-          this.setProxyAuthRequired(serverName, true)
+          this.setProxyAuthRequired(proxyKey, true)
         } else if (upstreamRes.ok) {
-          this.setProxyAuthRequired(serverName, false)
+          this.setProxyAuthRequired(proxyKey, false)
         }
       }
 
@@ -1051,12 +1251,28 @@ export class McpRelayServer {
         return
       }
       const reader = upstreamRes.body.getReader()
+      let cancelled = false
+      const cancelReader = () => {
+        if (cancelled) return
+        cancelled = true
+        void reader.cancel().catch(() => {})
+      }
+      const onAbort = () => cancelReader()
+      if (abortScope.signal.aborted) {
+        cancelReader()
+      } else {
+        abortScope.signal.addEventListener("abort", onAbort, { once: true })
+      }
       try {
         while (true) {
+          if (abortScope.signal.aborted) {
+            cancelReader()
+            break
+          }
           const { done, value } = await reader.read()
           if (done) break
-          if (res.writableEnded || res.destroyed) {
-            await reader.cancel().catch(() => {})
+          if (abortScope.signal.aborted || res.writableEnded || res.destroyed) {
+            cancelReader()
             break
           }
           const chunk = Buffer.from(value.buffer, value.byteOffset, value.byteLength)
@@ -1066,20 +1282,27 @@ export class McpRelayServer {
                 res.off("drain", finish)
                 res.off("close", finish)
                 res.off("error", finish)
+                abortScope.signal.removeEventListener("abort", finish)
                 resolve()
               }
               res.once("drain", finish)
               res.once("close", finish)
               res.once("error", finish)
+              if (abortScope.signal.aborted) {
+                finish()
+              } else {
+                abortScope.signal.addEventListener("abort", finish, { once: true })
+              }
             })
           }
         }
       } finally {
+        abortScope.signal.removeEventListener("abort", onAbort)
         try {
           reader.releaseLock()
         } catch {}
       }
-      if (!res.writableEnded && !res.destroyed) {
+      if (!abortScope.signal.aborted && !res.writableEnded && !res.destroyed) {
         res.end()
       }
     } catch (err) {
@@ -1113,6 +1336,7 @@ export class McpRelayServer {
         } catch {}
       }
     } finally {
+      deadline?.dispose()
       abortScope.dispose()
     }
   }

@@ -247,6 +247,20 @@ export interface SessionBridgeOptions {
   ) => string | undefined
   /** Override failure retry cooldown (ms) for native `/compact` in tests. */
   readonly nativeCompactRetryCooldownMs?: number
+  /** Bounded wait (ms) for a cancelled prompt to settle before confirming session close and killing a wedged proc. */
+  readonly cancelSettleTimeoutMs?: number
+  /** Timeout (ms) for the post-cancel `session/close` confirmation. */
+  readonly cancelCloseTimeoutMs?: number
+  /** Bounded wait (ms) for a soft-reset `settlingPrompt` / `session/close` confirmation before escalating to a proc kill. */
+  readonly settlingPromptTimeoutMs?: number
+  /** Max age (ms) for a warm spare proc before it is rejected on claim. */
+  readonly warmSpareTtlMs?: number
+  /** Wall-clock jump over monotonic time (ms) treated as host sleep for warm spare claims. */
+  readonly warmSpareSleepJumpMs?: number
+  /** Silent-prompt watchdog timeout (ms); `0` disables the watchdog. */
+  readonly promptInactivityTimeoutMs?: number
+  /** Watchdog tick interval (ms). */
+  readonly watchdogSliceMs?: number
 }
 
 export interface PendingMcpCall {
@@ -400,6 +414,12 @@ export interface ActiveTurn extends StreamBlockState {
   unsentSteer?: boolean
   /** An update or client-side tool/permission request makes this attempt unsafe to replay. */
   promptActivity?: boolean
+  /** Revert fence captured when this turn started; stale pre-revert callbacks cannot attach after a bump. */
+  revertGeneration?: number
+  /** Sleep-aware prompt inactivity watchdog state. */
+  inactivityTimer?: ReturnType<typeof setTimeout>
+  inactivityLastTickWall?: number
+  inactivitySilenceMs?: number
   /** `MAX(idx)` in `agy`'s `gen_metadata` table captured right before this turn's first prompt. */
   usageDbBaselineMaxIdx?: number
   /** Advancing `MAX(idx)` cursor updated as intermediate relay `tool-calls` steps emit usage. */
@@ -478,6 +498,10 @@ export interface BridgeSession {
    * before falling back to plain-text handoff.
    */
   pendingRevertFork?: boolean
+  /** Wall-clock time of the latest `handleSessionRevert` fence. */
+  revertedAt?: number
+  /** Monotonic revert fence bumped by `handleSessionRevert` to detach pre-revert callbacks. */
+  revertGeneration?: number
   /**
    * Pre-revert `S0` baseline snapshotted by `handleSessionRevert` so a
    * subsequent native revert `session/fork` retains the source trajectory's
@@ -667,6 +691,8 @@ export interface WarmSpare {
   sandbox: boolean
   processPerSession: boolean
   extraDirsKey: string
+  createdAt: number
+  createdMonoMs: number
   holder: { owner?: BridgeSession }
 }
 
@@ -699,6 +725,31 @@ export const COOLDOWN_BUCKETS: readonly CooldownBucket[] = ["global", "claude-gp
  * proc. If it hangs, the proc is torn down so the replacement starts clean.
  */
 export const SETTLING_PROMPT_TIMEOUT_MS = 2000
+
+/**
+ * Bounded post-cancel settlement window in `handleInterrupt`. If a cancelled
+ * prompt does not settle within this window, confirm session close and kill
+ * the wedged `agy acp` proc so the next turn starts clean.
+ */
+export const CANCEL_SETTLE_TIMEOUT_MS = 5_000
+
+/** Default timeout (ms) for confirming `session/close` before killing a wedged proc. */
+export const CANCEL_CLOSE_CONFIRM_TIMEOUT_MS = 2_000
+
+/** Default max age for a pre-warmed spare proc before claim rejects it. */
+export const WARM_SPARE_TTL_MS = 10 * 60_000
+
+/** Wall-clock jump over monotonic time (ms) treated as host sleep for warm spares. */
+export const WARM_SPARE_SLEEP_JUMP_MS = 15_000
+
+/** Default silent-prompt watchdog timeout; `0` disables it. */
+export const PROMPT_INACTIVITY_TIMEOUT_MS = 15 * 60_000
+
+/** Default prompt inactivity watchdog tick interval. */
+export const WATCHDOG_SLICE_MS = 60_000
+
+/** Wall-clock vs timer slice drift (ms) treated as host sleep in the watchdog. */
+export const WATCHDOG_SLEEP_JUMP_MS = 10_000
 
 /**
  * Bounded grace window in `advanceSteer` after sending `session/cancel`

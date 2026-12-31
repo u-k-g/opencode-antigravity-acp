@@ -53,6 +53,7 @@ export interface FakeProcExtras {
   readonly promptCalls: FakeProcPromptCall[]
   readonly cancelCalls: string[]
   readonly closeSessionCalls: string[]
+  readonly closeSessionConfirmedCalls: string[]
   readonly requestCalls: Array<{
     readonly method: string
     readonly params: unknown
@@ -105,6 +106,10 @@ export interface FakeProcOverrides {
   readonly cancel?: (sessionId: string) => void
   readonly killImmediate?: () => void
   readonly closeSession?: (sessionId: string) => Promise<any>
+  readonly closeSessionConfirmed?: (
+    sessionId: string,
+    options?: { readonly timeoutMs?: number; readonly signal?: AbortSignal },
+  ) => Promise<boolean>
   readonly dispose?: () => Promise<void>
   // Hook callbacks (keep automatic call tracking)
   readonly onInitialize?: () => Promise<any> | any
@@ -139,6 +144,7 @@ export function createFakeProc(overrides: FakeProcOverrides = {}): FakeProc {
   const promptCalls: FakeProcPromptCall[] = []
   const cancelCalls: string[] = []
   const closeSessionCalls: string[] = []
+  const closeSessionConfirmedCalls: string[] = []
   const requestCalls: FakeProcExtras["requestCalls"] = []
 
   let seq = 0
@@ -177,6 +183,7 @@ export function createFakeProc(overrides: FakeProcOverrides = {}): FakeProc {
     promptCalls,
     cancelCalls,
     closeSessionCalls,
+    closeSessionConfirmedCalls,
     requestCalls,
 
     supportsSystemPromptAppend(): boolean {
@@ -348,6 +355,7 @@ export function createFakeProc(overrides: FakeProcOverrides = {}): FakeProc {
         return
       }
       impl.isClosed = true
+      impl.disposed = true
     },
 
     async closeSession(sessionId: string): Promise<any> {
@@ -355,6 +363,31 @@ export function createFakeProc(overrides: FakeProcOverrides = {}): FakeProc {
       closeSessionCalls.push(sessionId)
       if (overrides.onCloseSession) return overrides.onCloseSession(sessionId)
       return {}
+    },
+
+    async closeSessionConfirmed(
+      sessionId: string,
+      options?: { readonly timeoutMs?: number; readonly signal?: AbortSignal },
+    ): Promise<boolean> {
+      closeSessionConfirmedCalls.push(sessionId)
+      if (overrides.closeSessionConfirmed) {
+        return overrides.closeSessionConfirmed(sessionId, options)
+      }
+      if (overrides.closeSession) {
+        try {
+          await overrides.closeSession(sessionId)
+          return true
+        } catch {
+          return false
+        }
+      }
+      closeSessionCalls.push(sessionId)
+      try {
+        if (overrides.onCloseSession) await overrides.onCloseSession(sessionId)
+        return true
+      } catch {
+        return false
+      }
     },
 
     async dispose(): Promise<void> {

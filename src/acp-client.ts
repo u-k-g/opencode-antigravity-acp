@@ -916,6 +916,33 @@ export function extractAcpAgentVersion(response: unknown): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined
 }
 
+const STOP_HARD_DEADLINE_MS = 500
+
+const liveAcpProcesses = new Set<AcpProcess>()
+let liveAcpProcessesExitHandler: (() => void) | undefined
+
+function trackLiveAcpProcess(proc: AcpProcess): void {
+  liveAcpProcesses.add(proc)
+  if (!liveAcpProcessesExitHandler) {
+    liveAcpProcessesExitHandler = () => {
+      for (const live of [...liveAcpProcesses]) {
+        try {
+          live.killOnHostExit()
+        } catch {}
+      }
+    }
+    process.on("exit", liveAcpProcessesExitHandler)
+  }
+}
+
+function untrackLiveAcpProcess(proc: AcpProcess): void {
+  liveAcpProcesses.delete(proc)
+  if (liveAcpProcesses.size === 0 && liveAcpProcessesExitHandler) {
+    process.off("exit", liveAcpProcessesExitHandler)
+    liveAcpProcessesExitHandler = undefined
+  }
+}
+
 export class AcpProcess {
   private proc: ChildProcessWithoutNullStreams
   private nextId = 1
@@ -926,6 +953,13 @@ export class AcpProcess {
   private stderrLines: string[] = []
   private closed = false
   private disposePromise?: Promise<void>
+  private resolveDispose?: () => void
+  private stopDone = false
+  private stopGraceTimer?: ReturnType<typeof setTimeout>
+  private stopHardTimer?: ReturnType<typeof setTimeout>
+  private readonly onStopExit = () => {
+    this.finishStop()
+  }
   private exitNotified = false
   private binary: string
   private readonly windowsBatch: boolean
@@ -946,6 +980,7 @@ export class AcpProcess {
       detached: process.platform !== "win32",
       windowsVerbatimArguments: launch.windowsVerbatimArguments,
     })
+    trackLiveAcpProcess(this)
 
     this.proc.stdin.on("error", (err) => {
       this.closed = true
@@ -953,7 +988,20 @@ export class AcpProcess {
       void this.dispose()
     })
 
-    this.proc.stdout.on("error", () => {})
+    const failForStdoutDeath = (message: string, err?: Error) => {
+      if (this.closed) return
+      this.closed = true
+      this.failAllPending(err ?? new Error(message))
+    }
+    this.proc.stdout.on("error", (err) => {
+      failForStdoutDeath("agy acp stdout pipe failed", err)
+    })
+    this.proc.stdout.on("end", () => {
+      failForStdoutDeath("agy acp stdout ended unexpectedly while process is still running")
+    })
+    this.proc.stdout.on("close", () => {
+      failForStdoutDeath("agy acp stdout closed unexpectedly while process is still running")
+    })
 
     this.proc.stderr.on("error", () => {})
 
@@ -988,11 +1036,13 @@ export class AcpProcess {
 
     this.proc.on("error", (err) => {
       this.closed = true
+      const tail = this.stderrLines.join("\n")
       if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
         this.failAllPending(new AgyNotFoundError(binary))
-        return
+      } else {
+        this.failAllPending(err)
       }
-      this.failAllPending(err)
+      this.notifyExit(null, null, tail)
     })
 
     const onTerminate = (code: number | null, signal: NodeJS.Signals | null) => {
@@ -1070,9 +1120,22 @@ export class AcpProcess {
     signal: NodeJS.Signals | null,
     tail: string,
   ): void {
+    untrackLiveAcpProcess(this)
     if (this.exitNotified) return
     this.exitNotified = true
     this.options.onExit?.(code, signal, tail)
+  }
+
+  /** @internal Sends SIGKILL to a still-live child process group when the host exits. */
+  killOnHostExit(): void {
+    if (this.hasExited()) return
+    if (process.platform === "win32") {
+      try {
+        this.proc.kill("SIGKILL")
+      } catch {}
+      return
+    }
+    this.signalProcess("SIGKILL")
   }
 
   private hasExited(): boolean {
@@ -1331,7 +1394,7 @@ export class AcpProcess {
     this.write({ jsonrpc: "2.0", method, params })
   }
 
-  async initialize(): Promise<any> {
+  async initialize(options?: { readonly signal?: AbortSignal }): Promise<any> {
     const res = await this.request(
       "initialize",
       {
@@ -1342,6 +1405,7 @@ export class AcpProcess {
         clientInfo: { name: "acp-bridge", version: PLUGIN_VERSION },
       },
       15_000,
+      options?.signal,
     )
     if (
       res &&
@@ -1366,7 +1430,11 @@ export class AcpProcess {
 
   private launchSession(
     method: "session/new" | "session/resume" | "session/fork",
-    params: AcpSessionLaunch & { readonly sessionId?: string; readonly messageId?: string },
+    params: AcpSessionLaunch & {
+      readonly sessionId?: string
+      readonly messageId?: string
+      readonly signal?: AbortSignal
+    },
     timeoutMs: number,
   ): Promise<any> {
     const append = params.systemPromptAppend?.trim()
@@ -1399,21 +1467,29 @@ export class AcpProcess {
       mcpServers: params.mcpServers ? [...params.mcpServers] : [],
       ...(Object.keys(meta).length > 0 ? { _meta: meta } : {}),
     }
-    return this.request(method, payload, timeoutMs).then((res) => {
+    return this.request(method, payload, timeoutMs, params.signal).then((res) => {
       this.capturePlanTier(res)
       return res
     })
   }
 
-  newSession(params: AcpSessionLaunch): Promise<any> {
+  newSession(params: AcpSessionLaunch & { readonly signal?: AbortSignal }): Promise<any> {
     return this.launchSession("session/new", params, 30_000)
   }
 
-  resumeSession(params: AcpSessionLaunch & { readonly sessionId: string }): Promise<any> {
+  resumeSession(
+    params: AcpSessionLaunch & { readonly sessionId: string; readonly signal?: AbortSignal },
+  ): Promise<any> {
     return this.launchSession("session/resume", params, 20_000)
   }
 
-  forkSession(params: AcpSessionLaunch & { readonly sessionId: string; readonly messageId?: string }): Promise<any> {
+  forkSession(
+    params: AcpSessionLaunch & {
+      readonly sessionId: string
+      readonly messageId?: string
+      readonly signal?: AbortSignal
+    },
+  ): Promise<any> {
     return this.launchSession("session/fork", params, 30_000)
   }
 
@@ -1437,7 +1513,9 @@ export class AcpProcess {
    * Benign already-authenticated errors resolve `undefined` so cached/env
    * auth keeps working seamlessly. Unknown servers resolve `undefined`.
    */
-  async authenticate(): Promise<any | undefined> {
+  async authenticate(
+    options?: { readonly signal?: AbortSignal; readonly timeoutMs?: number },
+  ): Promise<any | undefined> {
     const methodId = resolveAcpAuthMethod()
     if (methodId === "gemini-api-key" && !process.env.GEMINI_API_KEY?.trim()) {
       throw new Error(
@@ -1449,7 +1527,12 @@ export class AcpProcess {
     }
     try {
       // agy also boots its backend and refreshes post-login settings during authentication.
-      const res = await this.request("authenticate", payload, 60_000)
+      const res = await this.request(
+        "authenticate",
+        payload,
+        options?.timeoutMs ?? 60_000,
+        options?.signal,
+      )
       this.capturePlanTier(res)
       return res
     } catch (err) {
@@ -1473,40 +1556,110 @@ export class AcpProcess {
   }
 
   killImmediate(): void {
-    void this.stop("AcpProcess halted immediately", 500, false)
+    this.closed = true
+    this.failAllPending(new Error("AcpProcess halted immediately"))
+    if (this.disposePromise) {
+      if (this.hasExited() || this.proc.pid === undefined) {
+        this.finishStop()
+        return
+      }
+      if (this.stopDone) {
+        this.signalProcess("SIGKILL")
+        return
+      }
+      this.clearGraceTimer()
+      this.forceKillAndDeadline()
+      return
+    }
+    void this.stop("AcpProcess halted immediately", 0, false)
   }
 
-  closeSession(sessionId: string): Promise<any> {
-    return this.request("session/close", { sessionId }, 5_000).catch(() => undefined)
+  closeSession(
+    sessionId: string,
+    options?: { readonly signal?: AbortSignal; readonly timeoutMs?: number },
+  ): Promise<any> {
+    return this.request("session/close", { sessionId }, options?.timeoutMs ?? 5_000, options?.signal)
+      .catch(() => undefined)
+  }
+
+  closeSessionConfirmed(
+    sessionId: string,
+    options?: { readonly timeoutMs?: number; readonly signal?: AbortSignal },
+  ): Promise<boolean> {
+    return this.request("session/close", { sessionId }, options?.timeoutMs ?? 5_000, options?.signal)
+      .then(() => true)
+      .catch(() => false)
   }
 
   dispose(): Promise<void> {
     return this.stop("AcpProcess disposed", 1_500, true)
   }
 
+  private clearGraceTimer(): void {
+    if (this.stopGraceTimer) {
+      clearTimeout(this.stopGraceTimer)
+      this.stopGraceTimer = undefined
+    }
+  }
+
+  private scheduleStopEscalation(graceMs: number): void {
+    this.clearGraceTimer()
+    this.stopGraceTimer = setTimeout(() => {
+      this.stopGraceTimer = undefined
+      this.forceKillAndDeadline()
+    }, Math.max(0, graceMs))
+    this.stopGraceTimer.unref?.()
+  }
+
+  private forceKillAndDeadline(): void {
+    if (this.stopDone) return
+    if (this.stopHardTimer) {
+      clearTimeout(this.stopHardTimer)
+      this.stopHardTimer = undefined
+    }
+    this.signalProcess("SIGKILL")
+    this.stopHardTimer = setTimeout(() => {
+      this.stopHardTimer = undefined
+      this.finishStop()
+    }, STOP_HARD_DEADLINE_MS)
+    this.stopHardTimer.unref?.()
+  }
+
+  private finishStop(): void {
+    if (this.stopDone) return
+    this.stopDone = true
+    this.clearGraceTimer()
+    if (this.stopHardTimer) {
+      clearTimeout(this.stopHardTimer)
+      this.stopHardTimer = undefined
+    }
+    this.proc.off("exit", this.onStopExit)
+    this.proc.off("close", this.onStopExit)
+    this.destroyStreams()
+    if (this.hasExited() || this.proc.pid === undefined) {
+      untrackLiveAcpProcess(this)
+    }
+    const resolve = this.resolveDispose
+    this.resolveDispose = undefined
+    resolve?.()
+  }
+
   private stop(message: string, graceMs: number, endStdin: boolean): Promise<void> {
-    if (this.disposePromise) return this.disposePromise
     this.closed = true
     this.failAllPending(new Error(message))
+    if (this.disposePromise) return this.disposePromise
     if (this.hasExited() || this.proc.pid === undefined) {
       this.destroyStreams()
-      return Promise.resolve()
+      untrackLiveAcpProcess(this)
+      this.disposePromise = Promise.resolve()
+      return this.disposePromise
     }
 
+    this.stopDone = false
     this.disposePromise = new Promise<void>((resolve) => {
-      const done = () => {
-        clearTimeout(timer)
-        this.proc.off("exit", done)
-        this.proc.off("close", done)
-        this.destroyStreams()
-        resolve()
-      }
-      const timer = setTimeout(() => {
-        if (!this.hasExited()) this.signalProcess("SIGKILL")
-      }, graceMs)
-      timer.unref?.()
-      this.proc.once("exit", done)
-      this.proc.once("close", done)
+      this.resolveDispose = resolve
+      this.proc.once("exit", this.onStopExit)
+      this.proc.once("close", this.onStopExit)
     })
     if (endStdin) {
       try {
@@ -1514,6 +1667,7 @@ export class AcpProcess {
       } catch {}
     }
     this.signalProcess("SIGTERM")
+    this.scheduleStopEscalation(graceMs)
     return this.disposePromise
   }
 }

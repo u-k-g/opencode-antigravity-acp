@@ -911,6 +911,41 @@ export default Plugin.define({
         })
       }
 
+      // Lifecycle teardown/revert can wait on storage, process shutdown, or a
+      // wedged prompt. Never block the shared event stream for other sessions:
+      // serialize per session (plus the bridge's own resetLock) and swallow/log
+      // failures in a forked child that inherits the host logger.
+      const sessionLifecycleChains = new Map<string, Promise<void>>()
+      const scheduleSessionLifecycle = (
+        sid: string,
+        work: () => Promise<unknown>,
+      ): Promise<unknown> => {
+        const prev = sessionLifecycleChains.get(sid)
+        let result: Promise<unknown>
+        if (prev) {
+          result = prev.catch(() => undefined).then(work)
+        } else {
+          try {
+            result = Promise.resolve(work())
+          } catch (err) {
+            result = Promise.reject(err)
+          }
+        }
+        void result.catch(() => {})
+        const tail = result.then(() => undefined, () => undefined)
+        sessionLifecycleChains.set(sid, tail)
+        void tail.then(() => {
+          if (sessionLifecycleChains.get(sid) === tail) sessionLifecycleChains.delete(sid)
+        })
+        return result
+      }
+      const runSessionLifecycle = (evt: any, work: () => Promise<unknown>) =>
+        Effect.promise(work).pipe(
+          Effect.catchCause(onEventFailure(evt)),
+          Effect.forkChild({ startImmediately: true }),
+          Effect.asVoid,
+        )
+
       // Start immediately so the bridge captures ownership before any withdrawal.
       // Independent limits keep slow compaction reads from starving steers.
       const maxChecksPerKind = 32
@@ -965,26 +1000,34 @@ export default Plugin.define({
           return Effect.void
         }
         if (evt.type === "session.revert.committed") {
-          return Effect.promise(() => bridge.handleSessionRevert(sid))
+          return runSessionLifecycle(evt, () =>
+            scheduleSessionLifecycle(sid, () => bridge.handleSessionRevert(sid)),
+          )
         }
         if (evt.type === "session.moved") {
           const nextDir = evt?.data?.location?.directory
-          return Effect.promise(() =>
-            bridge.handleSessionMoved(
-              sid,
-              typeof nextDir === "string" ? nextDir : undefined,
+          return runSessionLifecycle(evt, () =>
+            scheduleSessionLifecycle(sid, () =>
+              bridge.handleSessionMoved(
+                sid,
+                typeof nextDir === "string" ? nextDir : undefined,
+              ),
             ),
           )
         }
         if (evt.type === "session.archived") {
           if (!bridge.hasSession(sid)) return Effect.void
-          return Effect.promise(() => bridge.handleSessionArchived(sid))
+          return runSessionLifecycle(evt, () =>
+            scheduleSessionLifecycle(sid, () => bridge.handleSessionArchived(sid)),
+          )
         }
         if (evt.type === "session.deleted") {
           nonUserInboxIds.delete(sid)
           settledInboxIds.delete(sid)
           if (!bridge.hasSession(sid)) return Effect.void
-          return Effect.promise(() => bridge.deleteSession(sid))
+          return runSessionLifecycle(evt, () =>
+            scheduleSessionLifecycle(sid, () => bridge.deleteSession(sid)),
+          )
         }
         if (evt.type === "session.inbox.cancelled" || evt.type === "session.inbox.delivered") {
           const inboxID = evt.data.inboxID

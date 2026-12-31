@@ -979,7 +979,7 @@ describe("SessionBridgeManager HTTP MCP proxy integration", () => {
       expect(attached).toHaveLength(1)
       expect(attached[0].name).toBe("galileo-mcp")
       expect(attached[0].type).toBe("http")
-      expect(attached[0].url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/proxy\/galileo-mcp$/)
+      expect(attached[0].url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/proxy\/[^/]+\/galileo-mcp$/)
       expect(attached[0].headers).toEqual(bridge.mcpRelay.authHeaders())
 
       // Signature stays keyed on upstream config, NOT loopback port or bearer token!
