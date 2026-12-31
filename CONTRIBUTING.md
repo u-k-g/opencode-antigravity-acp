@@ -17,7 +17,7 @@ Thanks for your interest in contributing!
    ```bash
    bun run typecheck
    bun test
-   bun run build
+   bun run build:gui
    ```
 
 3. Test locally in OpenCode by placing or symlinking the repo into `~/.config/opencode/plugins/opencode-antigravity-acp`, then running:
@@ -26,7 +26,7 @@ Thanks for your interest in contributing!
    opencode service restart
    ```
 
-   Remember to rebuild (`bun run build`) whenever editing `src/gui.tsx` so `dist/gui-experimental.cjs` stays up to date.
+   Remember to rebuild (`bun run build:gui`) whenever editing `src/gui.tsx` so `dist/gui-experimental.cjs` stays up to date.
 
 ## Non-Negotiable Architecture & Safety Rules
 
@@ -42,7 +42,7 @@ Pull requests **must** preserve these core invariants:
 
 1. Fork the repository and create a topic branch (`git checkout -b fix/my-change`).
 2. Add or update unit tests in `test/` for your changes.
-3. Ensure `bun run typecheck`, `bun test`, and `bun run build` all pass.
+3. Ensure `bun run typecheck`, `bun test`, and `bun run build:gui` all pass.
 4. Open a pull request with a clear summary of what changed and how it was tested.
 
 ## Releasing

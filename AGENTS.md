@@ -42,4 +42,4 @@
 - 遇到 429、额度或权限错误快速停止，禁止自动重试循环；插件卸载时不发出可重试的流错误。
 - 使用其他提供商时，不为 ACP 提前启动进程、监听 MCP 中转端口或订阅全局 SSE 流。
 - 在 `test/` 复用现有夹具，先复现问题，再核对实际发往 ACP 的内容、调用次数和顺序、取消对象及最终状态。既检查应送达的内容，也检查应排除的内容。
-- 代码改动运行 `bun run typecheck`、`bun test`、`bun run build`。修改 `src/gui.tsx` 后同步更新构建产物 `dist/gui-experimental.cjs`。
+- 代码改动运行 `bun run typecheck`、`bun test`、`bun run build:gui`。修改 `src/gui.tsx` 后同步更新构建产物 `dist/gui-experimental.cjs`。

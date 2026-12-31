@@ -199,7 +199,7 @@ Example per-model context limits in `opencode.json`:
 bun install
 bun run typecheck
 bun test
-bun run build
+bun run build:gui
 ```
 
 To map another `agy` tool to a native OpenCode card, add an entry to `toolMappings` in [`src/native-tool-map.ts`](./src/native-tool-map.ts) and a matching test in [`test/native-tool-map.test.ts`](./test/native-tool-map.test.ts).

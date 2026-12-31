@@ -199,7 +199,7 @@ opencode service restart
 bun install
 bun run typecheck
 bun test
-bun run build
+bun run build:gui
 ```
 
 如需将新的 `agy` 工具映射为 OpenCode 原生工具卡，请在 [`src/native-tool-map.ts`](./src/native-tool-map.ts) 的 `toolMappings` 中添加条目，并在 [`test/native-tool-map.test.ts`](./test/native-tool-map.test.ts) 补充对应单元测试。
