@@ -342,7 +342,12 @@ function hasAcpMarkerOn(holder: any): boolean {
  * leaves their hosted tool results in assistant history and wedges OpenAI Chat models
  * after a provider switch.
  */
-export function sanitizeForNonAcpModel(messages: any[]): void {
+export interface NonAcpSanitizeOptions {
+  /** Stored assistant message IDs authored by the Antigravity ACP provider. */
+  readonly acpMessageIds?: ReadonlySet<string>
+}
+
+export function sanitizeForNonAcpModel(messages: any[], options?: NonAcpSanitizeOptions): void {
   sanitizeMessageParts(
     messages,
     (msg, part) => {
@@ -351,9 +356,11 @@ export function sanitizeForNonAcpModel(messages: any[]): void {
       const toolName = String(part.name ?? part.toolName ?? "")
       const partMarked = hasAcpMarkerOn(part)
       const msgMarked = hasAcpMarkerOn(msg)
+      const messageIsAcp =
+        typeof msg.id === "string" && options?.acpMessageIds?.has(msg.id) === true
       const isAcpHosted =
         (part.providerExecuted === true &&
-          (partMarked || msgMarked || toolName.startsWith("acp_"))) ||
+          (partMarked || msgMarked || messageIsAcp || toolName.startsWith("acp_"))) ||
         (partMarked && part.providerExecuted !== false)
       if (!isAcpHosted) return undefined
       return {

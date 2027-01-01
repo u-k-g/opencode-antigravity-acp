@@ -384,7 +384,10 @@ export default Plugin.define({
             }
           } else {
             bridge.clearCompletedAcpTurn(input.sessionID)
-            sanitizeForNonAcpModel(input.messages as any[])
+            const acpMessageIds = yield* Effect.promise(() =>
+              bridge.getAcpAssistantMessageIds(String(input.sessionID)),
+            )
+            sanitizeForNonAcpModel(input.messages as any[], { acpMessageIds })
           }
         }),
       )
@@ -394,7 +397,7 @@ export default Plugin.define({
       // instructions / tools for Antigravity without touching the main session's
       // live contextSnapshot.
       yield* ctx.session.hook("generate", (input) =>
-        Effect.sync(() => {
+        Effect.gen(function* () {
           stripAcpNoticeMessages(input.messages)
           if (input.model.providerID === ACP_PROVIDER_ID) {
             stripDisallowedAcpInstructionMessages(input.messages)
@@ -402,7 +405,10 @@ export default Plugin.define({
             input.system = []
             input.tools = {}
           } else {
-            sanitizeForNonAcpModel(input.messages as any[])
+            const acpMessageIds = yield* Effect.promise(() =>
+              bridge.getAcpAssistantMessageIds(String(input.sessionID)),
+            )
+            sanitizeForNonAcpModel(input.messages as any[], { acpMessageIds })
           }
         }),
       )

@@ -932,6 +932,23 @@ export class SessionBridgeManager {
     }
   }
 
+  /**
+   * Stored assistant message IDs originally authored by Antigravity ACP.
+   * OpenCode strips provider metadata from replayed tool parts when the model
+   * switches to another provider, so the stored model is the reliable marker
+   * for sanitizing those hosted tool calls/results before a non-ACP request.
+   */
+  async getAcpAssistantMessageIds(sessionID: string): Promise<ReadonlySet<string>> {
+    const context = await this.readSessionContext(sessionID)
+    const ids = new Set<string>()
+    for (const message of context ?? []) {
+      if (message.type === "assistant" && message.model?.providerID === ACP_PROVIDER_ID) {
+        ids.add(String(message.id))
+      }
+    }
+    return ids
+  }
+
   private hasUnseenNonAcpInContextMessages(context: readonly SessionMessage.Info[], observedID?: string): boolean {
     return latestContextActivity(context, observedID) === "foreign"
   }

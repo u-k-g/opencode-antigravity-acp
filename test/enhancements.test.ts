@@ -916,6 +916,80 @@ describe("Custom MCP passthrough and lifecycle hooks", () => {
     }
   })
 
+  test("context hook sanitizes metadata-stripped ACP tool results after a provider switch", async () => {
+    const mock = createMockCtx({
+      directory: "/tmp/acp-switch-test",
+      sessionContext: () =>
+        Effect.succeed([
+          {
+            id: "msg_acp_turn",
+            type: "assistant",
+            model: { providerID: ACP_PROVIDER_ID, id: "gemini-4-neon" },
+          },
+        ]),
+    })
+    const scope = Effect.runSync(Scope.make())
+    try {
+      await Effect.runPromise(pluginDef.effect(mock.ctx).pipe(Scope.provide(scope)))
+      const ctxHook = mock.hooks.get("context")?.[0]
+      expect(ctxHook).toBeDefined()
+      const nonAcpInput: any = {
+        sessionID: "ses-switch-metadata-stripped",
+        agent: "build",
+        model: { providerID: "opencode-go", id: "deepseek-v4.1-flash" },
+        messages: [
+          {
+            id: "msg_acp_turn",
+            role: "assistant",
+            content: [
+              { type: "reasoning", text: "checking" },
+              {
+                type: "tool-call",
+                id: "call_bash",
+                name: "bash",
+                input: { command: "pwd" },
+                providerExecuted: true,
+              },
+              {
+                type: "tool-result",
+                id: "call_bash",
+                name: "bash",
+                result: { type: "text", value: "/repo" },
+                providerExecuted: true,
+              },
+              {
+                type: "tool-call",
+                id: "call_relay",
+                name: "execute",
+                input: { code: "return 1" },
+                providerExecuted: false,
+              },
+            ],
+          },
+        ],
+        system: [],
+        tools: {},
+      }
+      await Effect.runPromise(ctxHook!(nonAcpInput))
+      expect(nonAcpInput.messages[0].content).toEqual([
+        { type: "reasoning", text: "checking" },
+        {
+          type: "text",
+          text: "[Antigravity tool call `bash`: {\"command\":\"pwd\"}]\n[Antigravity tool `bash` result: /repo]",
+        },
+        {
+          type: "tool-call",
+          id: "call_relay",
+          name: "execute",
+          input: { code: "return 1" },
+          providerExecuted: false,
+        },
+      ])
+    } finally {
+      await Effect.runPromise(Scope.close(scope, { _tag: "Success", value: undefined } as any))
+    }
+  })
+
   test("MCP passthrough modes (off | manual | dedup | all) deduplicate against active agy MCPs and react to live changes", async () => {
     const procs: any[] = []
     let activeAgyMcps: AgyMcpServerDescriptor[] = [

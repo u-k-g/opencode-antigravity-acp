@@ -215,3 +215,65 @@ test("model switch rewrites ACP hosted tools stored with OpenCode v2 native mark
     { type: "text", text: "done" },
   ])
 })
+
+test("model switch rewrites unstamped ACP hosted tools using stored ACP message IDs", () => {
+  const messages = [
+    {
+      id: "msg_acp_turn",
+      role: "assistant",
+      content: [
+        { type: "reasoning", text: "checking" },
+        {
+          type: "tool-call",
+          id: "call_bash",
+          name: "bash",
+          input: { command: "pwd" },
+          providerExecuted: true,
+        },
+        {
+          type: "tool-result",
+          id: "call_bash",
+          name: "bash",
+          result: { type: "text", value: "/repo" },
+          providerExecuted: true,
+        },
+        {
+          type: "tool-call",
+          id: "call_relay",
+          name: "execute",
+          input: { code: "return 1" },
+          providerExecuted: false,
+        },
+      ],
+    },
+    {
+      id: "msg_other_turn",
+      role: "assistant",
+      content: [
+        {
+          type: "tool-call",
+          id: "call_other",
+          name: "bash",
+          input: { command: "ls" },
+          providerExecuted: true,
+        },
+      ],
+    },
+  ]
+  sanitizeForNonAcpModel(messages, { acpMessageIds: new Set(["msg_acp_turn"]) })
+  expect(messages[0].content).toEqual([
+    { type: "reasoning", text: "checking" },
+    {
+      type: "text",
+      text: "[Antigravity tool call `bash`: {\"command\":\"pwd\"}]\n[Antigravity tool `bash` result: /repo]",
+    },
+    {
+      type: "tool-call",
+      id: "call_relay",
+      name: "execute",
+      input: { code: "return 1" },
+      providerExecuted: false,
+    },
+  ])
+  expect(messages[1].content[0].type).toBe("tool-call")
+})
