@@ -143,3 +143,75 @@ test("model switch rewrites ACP calls/results, but not native or relayed OpenCod
     relayed,
   ])
 })
+
+test("model switch rewrites ACP hosted tools stored with OpenCode v2 native markers", () => {
+  const acpNative = { acp: true }
+  const messages = [
+    {
+      role: "assistant",
+      native: acpNative,
+      content: [
+        {
+          type: "tool-call",
+          toolCallId: "call_read",
+          toolName: "read",
+          input: { filePath: "/repo/a.ts" },
+          providerExecuted: true,
+          native: acpNative,
+        },
+        {
+          type: "tool-result",
+          toolCallId: "call_read",
+          toolName: "read",
+          result: { type: "text", value: "contents" },
+          providerExecuted: true,
+        },
+        {
+          type: "tool-call",
+          toolCallId: "call_bash",
+          toolName: "bash",
+          input: { command: "pwd" },
+          providerExecuted: true,
+          native: acpNative,
+        },
+        {
+          type: "tool-result",
+          toolCallId: "call_bash",
+          toolName: "bash",
+          result: { type: "text", value: "/repo" },
+          native: acpNative,
+        },
+        {
+          type: "tool-result",
+          toolCallId: "call_relayed",
+          toolName: "execute",
+          result: { type: "text", value: "kept" },
+          providerExecuted: false,
+          native: acpNative,
+        },
+        { type: "text", text: "done" },
+      ],
+    },
+  ]
+  sanitizeForNonAcpModel(messages)
+  expect(messages[0].content).toEqual([
+    {
+      type: "text",
+      text: [
+        "[Antigravity tool call `read`: {\"filePath\":\"/repo/a.ts\"}]",
+        "[Antigravity tool `read` result: contents]",
+        "[Antigravity tool call `bash`: {\"command\":\"pwd\"}]",
+        "[Antigravity tool `bash` result: /repo]",
+      ].join("\n"),
+    },
+    {
+      type: "tool-result",
+      toolCallId: "call_relayed",
+      toolName: "execute",
+      result: { type: "text", value: "kept" },
+      providerExecuted: false,
+      native: acpNative,
+    },
+    { type: "text", text: "done" },
+  ])
+})

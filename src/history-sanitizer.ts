@@ -321,23 +321,40 @@ function sanitizeMessageParts(
   }
 }
 
+function hasAcpMarkerOn(holder: any): boolean {
+  if (!holder || typeof holder !== "object") return false
+  if (holder.providerOptions && ACP_PROVIDER_ID in holder.providerOptions) return true
+  if (holder.providerMetadata && ACP_PROVIDER_ID in holder.providerMetadata) return true
+  if (holder.native && typeof holder.native === "object") {
+    if (ACP_PROVIDER_ID in holder.native || holder.native.acp === true) return true
+  }
+  return false
+}
+
 /**
  * Rewrites Antigravity providerExecuted (hosted) tool calls/results into plain text blocks
  * when a non-Antigravity model runs next, preventing Anthropic/OpenAI protocol serializers
  * from rejecting unfamiliar server-executed tool names.
+ *
+ * OpenCode v2 unwraps `providerMetadata[ACP_PROVIDER_ID]` into `native` on stored
+ * messages and parts. Native ACP tools such as `read`, `bash`, and `execute`
+ * do not carry the `acp_` prefix, so checking only `providerMetadata`/`providerOptions`
+ * leaves their hosted tool results in assistant history and wedges OpenAI Chat models
+ * after a provider switch.
  */
 export function sanitizeForNonAcpModel(messages: any[]): void {
   sanitizeMessageParts(
     messages,
     (msg, part) => {
       if (msg.role !== "assistant") return undefined
+      if (part.type !== "tool-call" && part.type !== "tool-result") return undefined
       const toolName = String(part.name ?? part.toolName ?? "")
+      const partMarked = hasAcpMarkerOn(part)
+      const msgMarked = hasAcpMarkerOn(msg)
       const isAcpHosted =
-        (part.type === "tool-call" || part.type === "tool-result") &&
-        part.providerExecuted === true &&
-        (Boolean(part.providerMetadata?.[ACP_PROVIDER_ID]) ||
-          part.providerOptions?.[ACP_PROVIDER_ID]?.acp === true ||
-          toolName.startsWith("acp_"))
+        (part.providerExecuted === true &&
+          (partMarked || msgMarked || toolName.startsWith("acp_"))) ||
+        (partMarked && part.providerExecuted !== false)
       if (!isAcpHosted) return undefined
       return {
         replacement: {
@@ -614,17 +631,8 @@ function formatToolResultOutput(output: LanguageModelV3ToolResultOutput): Extrac
 
 function hasAcpMarker(msg: LanguageModelV3Prompt[number]): boolean {
   if (msg.role !== "assistant") return false
-  const hasMarkerOn = (holder: any): boolean => {
-    if (!holder || typeof holder !== "object") return false
-    if (holder.providerOptions && ACP_PROVIDER_ID in holder.providerOptions) return true
-    if (holder.providerMetadata && ACP_PROVIDER_ID in holder.providerMetadata) return true
-    if (holder.native && typeof holder.native === "object") {
-      if (ACP_PROVIDER_ID in holder.native || holder.native.acp === true) return true
-    }
-    return false
-  }
-  if (hasMarkerOn(msg)) return true
-  return Array.isArray(msg.content) && msg.content.some((part) => hasMarkerOn(part))
+  if (hasAcpMarkerOn(msg)) return true
+  return Array.isArray(msg.content) && msg.content.some((part) => hasAcpMarkerOn(part))
 }
 
 function fileDataToBase64(data: Uint8Array | string | URL): string | undefined {
